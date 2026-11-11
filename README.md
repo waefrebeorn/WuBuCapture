@@ -2,6 +2,8 @@
 
 Ultra-low latency capture card viewer for Windows 11. DirectShow/Media Foundation → D3D11 with GPU-accelerated display.
 
+> **~WuBu~ AGI** — one system, many repositories. This is a **Windows media tool** (ultra-low-latency capture). The Body is [WuBuOS](https://github.com/waefrebeorn/WuBuOS), the Brain wubuwizard, the Compiler WuBuNOS.
+
 ## Features
 
 - **Sub-frame latency**: DXGI tearing present (no vsync wait), lock-free triple-buffered SPSC queue
