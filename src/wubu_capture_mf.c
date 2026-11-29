@@ -39,6 +39,7 @@ static const GUID MF_MT_FRAME_RATE_D_ =
 #include <mfreadwrite.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>   /* IDXGISwapChain2: frame-latency waitable object */
 #include <d3dcompiler.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,13 +77,26 @@ static UINT g_bbCount = 1;      /* back buffers DXGI actually gave us */
 static void query_display_res(UINT *w, UINT *h);
 static int g_stream_mode = 1;      /* be a good neighbour to OBS by default */
 /*
- * 0 = VSync (default). The compositor locks each frame to a panel refresh and
- *     drops surplus source frames, so a rate mismatch cannot produce held frames.
- * 1 = tear: free-running Present(0) paced by our own QPC timer. Only correct when
- *     the pacer is phase-locked to the panel, which we cannot guarantee, so this
- *     is opt-in via --tear for A/B comparison only.
+ * CLOCK OWNERSHIP — decided by measurement on DISPLAY3 (2560x1440 @ 119.998 Hz,
+ * 1080p60 source), 2026-11-29.
+ *
+ * 0 = VSync: Present(sync interval 2). Each source frame nominally occupies two
+ *     panel refreshes, so cadence is even ON PAPER. Measured, it is not: with a
+ *     2-buffer flip chain, Present(2) blocks ~16.7 ms per call, so the loop cannot
+ *     keep up with a 60 fps arrival stream and drops to ~50 fps. Present intervals
+ *     came out bimodal 16.4 / 25.2 ms (stdev 4.07) -- the 25 ms pairs are a missed
+ *     blank costing a full extra refresh. That is the stutter, and it is the
+ *     "sync interval is a floor, not a schedule" trap.
+ * 1 = tear: present on arrival, Present(0, ALLOW_TEARING), surplus slots to DWM.
+ *     Measured on the same setup: 60.3 fps, present stdev 0.12 ms, max 17.1 ms,
+ *     p95 latency 11.5 ms (vs 15.3). CPU 0.25 cores -- the spin tail is bounded by
+ *     the revolver, so this is not a busy loop and does not build up a queue.
+ *     A screen-level count of actual picture changes on DISPLAY3 agreed: 44.3 new
+ *     pictures/s with 18 long holds, against 35.4/s with 53 long holds.
+ *
+ * So tearing is the default. --vsync restores the interval path for A/B.
  */
-static int g_tear = 0;
+static int g_tear = 1;
 static int g_winW = 1280, g_winH = 720;
 static const int CAP_W = 1920, CAP_H = 1080;
 
@@ -347,6 +361,25 @@ static HRESULT InitD3D11(void) {
     hr = IDXGIFactory2_CreateSwapChainForHwnd(f, (IUnknown*)g_dev, g_hwnd, &scd, 0, 0, &g_swap);
     if (FAILED(hr)) return hr;
     IDXGIFactory_MakeWindowAssociation(f, g_hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+    /*
+     * FRAME-LATENCY WAITABLE OBJECT -- TRIED AND REJECTED, kept as a finding.
+     *
+     * MS, NVIDIA and Intel all document the same low-latency pattern: create the
+     * chain with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, call
+     * SetMaximumFrameLatency(1), then WaitForSingleObjectEx on the object before
+     * each Present. It is meant to block until the driver can accept a frame, with
+     * no guessed period and no spin.
+     *
+     * Measured here on DISPLAY3 (MS2131 card, 1080p60): it does NOT throttle.
+     * Presents with SyncInterval 0 + ALLOW_TEARING retire immediately, so the
+     * waitable object is permanently signalled and the loop free-ran at 3871 fps
+     * with 0.1 ms present intervals. Same present-storm class as a zero grid.
+     * The object only provides back-pressure when the compositor actually holds
+     * frames, which is not what a windowed tearing chain does on this driver.
+     *
+     * So the QPC grid stays, and it must always have a non-zero period.
+     */
 
     /*
          * GetBuffer returns an HRESULT and only writes *ppv on success. Leaving the
@@ -1307,7 +1340,7 @@ static void EnumDevices(void) {
             UINT32 nl;
             IMFActivate_GetAllocatedString(g_devices[i], &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &g_devNames[i], &nl);
             if (g_devNames[i])
-                fwprintf(stderr, L"  [%u] %s\n", i, g_devNames[i]);
+                fwprintf(stderr, L"  [%u] %ls\n", i, g_devNames[i]);
             else
                 fprintf(stderr, "  [%u] (unknown)\n", i);
         }
@@ -1377,11 +1410,44 @@ static HRESULT InitMF(int devIdx) {
         return E_FAIL;
     }
     if (g_devNames[devIdx])
-        fwprintf(stderr, L"Selected: [%d] %s\n", devIdx, g_devNames[devIdx]);
+        fwprintf(stderr, L"Selected: [%d] %ls\n", devIdx, g_devNames[devIdx]);
     else
         fprintf(stderr, "Selected: device [%d]\n", devIdx);
 
-    hr = MFCreateSourceReaderFromMediaSource(src, NULL, &g_reader);
+    /*
+     * SOURCE READER CONFIGURATION — this is where MF's default latency lives.
+     *
+     * Passing NULL (what this used to do) takes MF's PLAYBACK defaults: the reader
+     * keeps an internal queue to smooth delivery and can wait on a presentation
+     * clock. For a live view that queue is pure added age, and it is invisible in
+     * frame counters — frames still arrive "on time", they are just old.
+     *
+     * Only attributes listed in Microsoft's Source Reader Attributes page are used
+     * here. (A widely-copied blog suggests MF_SOURCE_READER_IGNORE_CLOCK; it is not
+     * a real attribute — it appears in neither the official list nor this SDK's
+     * mfreadwrite.h — so it is deliberately NOT set.)
+     *
+     *   MF_LOW_LATENCY                  smallest generate->deliver delay
+     *   MF_READWRITE_DISABLE_CONVERTERS do not insert an implicit colour-space or
+     *                                   frame-rate converter in front of us
+     *
+     * Both are best-effort: the driver may ignore them, which is why every claim
+     * about this path has to be measured rather than argued.
+     */
+    {
+        IMFAttributes *rdattr = NULL;
+        MFCreateAttributes(&rdattr, 2);
+        static const GUID MF_LOW_LATENCY_RD_ =
+            {0x9c27891a,0xed7a,0x40e1,{0x88,0xe8,0xb2,0x27,0x27,0xa0,0x24,0xee}};
+        HRESULT ha1 = IMFAttributes_SetUINT32(rdattr, &MF_LOW_LATENCY_RD_, 1);
+        HRESULT ha2 = IMFAttributes_SetUINT32(rdattr, &MF_READWRITE_DISABLE_CONVERTERS, 1);
+        hr = MFCreateSourceReaderFromMediaSource(src, rdattr, &g_reader);
+        IMFAttributes_Release(rdattr);
+        if (g_verbose)
+            fprintf(stderr, "reader attrs: MF_LOW_LATENCY hr=0x%08lX  "
+                            "DISABLE_CONVERTERS hr=0x%08lX\n",
+                    (unsigned long)ha1, (unsigned long)ha2);
+    }
     IMFMediaSource_Release(src);
     if (FAILED(hr)) return hr;
 
@@ -1583,11 +1649,39 @@ static void ToggleFS(void) {
             fs = 0;
             return;
         }
+        /*
+         * INDEPENDENT FLIP REQUIRES ALL THREE OF THESE, and getting any of them
+         * wrong silently costs a whole DWM composition (~31 ms measured; roughly
+         * one refresh of delay):
+         *   1. no caption, border, sizing grip or system menu -> WS_POPUP only
+         *   2. client area at the monitor's exact (0,0)
+         *   3. client size exactly the monitor's native size
+         * SWP_FRAMECHANGED is what actually makes the style change take effect on
+         * the non-client area; without it the old frame can survive the call and
+         * the window stays composited.
+         */
         SetWindowLong(g_hwnd, GWL_STYLE, WS_POPUP);
-        SetWindowPos(g_hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, w, h, SWP_SHOWWINDOW);
+        SetWindowPos(g_hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, w, h,
+                     SWP_SHOWWINDOW | SWP_FRAMECHANGED);
         g_needResize = 1;
         g_winW = w; g_winH = h;
-        fprintf(stderr, "Fullscreen: %dx%d\n", w, h);
+        if (g_verbose) {
+            RECT wr; GetWindowRect(g_hwnd, &wr);
+            DWORD st = (DWORD)GetWindowLong(g_hwnd, GWL_STYLE);
+            fprintf(stderr, "Fullscreen: %dx%d at (%ld,%ld)  style=0x%08lX %s "
+                            "(monitor wants (%ld,%ld) %dx%d)%s\n",
+                    w, h, wr.left, wr.top, (unsigned long)st,
+                    (st & WS_POPUP) ? "POPUP" : "NOT-POPUP",
+                    mi.rcMonitor.left, mi.rcMonitor.top,
+                    mi.rcMonitor.right - mi.rcMonitor.left,
+                    mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    (wr.left == mi.rcMonitor.left && wr.top == mi.rcMonitor.top &&
+                     wr.right - wr.left == w && wr.bottom - wr.top == h)
+                        ? "  [exact fit -> independent flip eligible]"
+                        : "  [NOT an exact fit -> DWM will compose this]");
+        } else {
+            fprintf(stderr, "Fullscreen: %dx%d\n", w, h);
+        }
     } else {
         SetWindowLong(g_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW|WS_VISIBLE);
         SetWindowPlacement(g_hwnd, &wp);
@@ -1657,6 +1751,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
            A/B: --csv 10 -> 7 periodic dips, --csv 200 -> 0). Default is a
            coarse 120 s so telemetry never perturbs what it is measuring. */
         if (strstr(cmd, "--tear")) g_tear = 1;
+        if (strstr(cmd, "--vsync")) g_tear = 0;   /* opt back into Present(sync interval) */
         /*
          * WHICH CLOCK DRIVES US -- MEASURED, AND THE ANSWER IS "NOT OURS".
          *
@@ -2261,13 +2356,32 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
              */
             if (!g_periodLocked && g_capIvN >= 32) {
                 LONG cn = g_capIvN; if (cn > LAT_N) cn = LAT_N;
-                double meas = wubu_stat_percentile(g_capIv, cn, 0.50);
+                /*
+                 * THE PERIOD MUST BE THE MEAN, NOT THE p50.
+                 *
+                 * A frame period is a RATE quantity: the only unbiased estimate is
+                 * total time over frames, i.e. the arithmetic mean of the intervals.
+                 * Media Foundation delivers samples in batches, so the interval
+                 * distribution is skewed. Measured on a genuinely 60.000 fps stream:
+                 * p50 = 16.30 ms, mean ~16.67 ms. The p50 is 2.2% SHORT.
+                 *
+                 * A grid 2.2% faster than the source never actually reaches its
+                 * deadline -- it is always already in the past -- so the pacer
+                 * silently stops pacing and the loop presents the same picture twice.
+                 * That is exactly the 61.3-62.4 fps we measured for a 60 fps source.
+                 * p50 was used here only because this file has no median helper; the
+                 * statistic itself was the bug.
+                 */
+                double meas = wubu_stat_mean(g_capIv, cn);
+                double p50  = wubu_stat_percentile(g_capIv, cn, 0.50);
                 double nominal = 1000.0 / ((g_negotiatedFps > 1.0) ? g_negotiatedFps : 60.0);
                 if (meas > 0.5 && fabs(meas - nominal) / nominal < 0.10) {
                     g_measuredSrcMs = meas;
                     /* Only the SOURCE-paced path uses this; a panel-paced grid is
-                       pinned to the panel and must not be retimed off the source. */
-                    if (g_tear && g_presPeriodMs > 0.0) g_presPeriodMs = meas;
+                       pinned to the panel and must not be retimed off the source.
+                       And with an EVEN integer cadence we deliberately have no grid
+                       at all (present on arrival), so do not resurrect one here. */
+                    if (g_tear && g_syncInterval == 0 && g_presPeriodMs > 0.0) g_presPeriodMs = meas;
                     /*
                      * Also arm the grid here when NO EVEN PANEL CADENCE EXISTS.
                      * 60.000 fps on the 99.982 Hz primary is 1.667 panels per frame,
@@ -2291,7 +2405,10 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                     g_periodLocked = 1;
                     if (g_verbose)
                         fprintf(stderr, "pacing locked to measured SOURCE "
-                                        "%.4f ms (%.3f Hz)\n", meas, 1000.0 / meas);
+                                        "%.4f ms mean (%.3f Hz)  [p50 %.4f ms would be "
+                                        "%.2f%% short]\n",
+                                meas, 1000.0 / meas, p50,
+                                100.0 * (p50 - meas) / meas);
                 } else if (g_verbose) {
                     fprintf(stderr, "measured source %.4f ms unusable "
                                     "(nominal %.4f); keeping nominal pacing\n",
@@ -2310,11 +2427,18 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
              * iteration, now that the measurement exists.
              *
              * Precedence, and only one clock may ever be active:
+             *   0. frame-latency waitable -> nothing here; the wait blocks at Present
              *   1. tearing                -> SOURCE period (nothing else paces it)
              *   2. even panel cadence     -> nothing; DXGI owns vsync
              *   3. no even panel cadence  -> SOURCE period, measured
              */
             if (g_tear) {
+                /*
+                 * Tearing with our own QPC grid. The period MUST be non-zero or the
+                 * loop presents unthrottled -- measured 4708 fps with presents every
+                 * 0.1 ms the one time this was allowed to reach zero. The measured
+                 * source interval is used, falling back to nominal before warmup.
+                 */
                 g_presPeriodMs = g_measuredSrcMs > 0.0
                     ? g_measuredSrcMs
                     : 1000.0 / ((g_negotiatedFps > 1.0) ? g_negotiatedFps : 60.0);
