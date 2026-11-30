@@ -97,6 +97,10 @@ static int g_stream_mode = 1;      /* be a good neighbour to OBS by default */
  * So tearing is the default. --vsync restores the interval path for A/B.
  */
 static int g_tear = 1;
+/* 0 = STRETCH the 16:9 source to fill the panel (previous behaviour, fills an
+       ultrawide with no bars, costs 34% horizontal distortion on 21:9).
+   1 = FIT, preserving aspect, pillarboxed. Toggled with the A key. */
+static int g_fitMode = 0;
 static int g_winW = 1280, g_winH = 720;
 static const int CAP_W = 1920, CAP_H = 1080;
 
@@ -685,11 +689,41 @@ static void RenderFrame(uint8_t *yuy2) {
          */
         ID3D11RenderTargetView *bdst = g_bbRtv[g_bbIndex % (g_bbCount ? g_bbCount : 1)];
         if (!bdst) bdst = g_rtv;
+        /*
+         * VIDEO FIT MODE — user's choice, not mine.
+         *
+         *   STRETCH (default, and what this app had before): the 16:9 source fills
+         *   the whole 21:9 panel. MEASURED on this box: a known-circular HUD ring
+         *   renders 64x48 px = 1.333 ratio, i.e. a 34% horizontal stretch. It is
+         *   geometrically wrong but it fills an ultrawide with no black bars, and
+         *   filling the panel is what this was always doing, so it stays the default.
+         *
+         *   FIT: uniform scale, letterbox/pillarbox the remainder in black. Correct
+         *   geometry, but on a 21:9 panel that means ~440 px of black each side.
+         *
+         * Press A to cycle. Nothing is resampled differently between them -- both are
+         * one textured quad; the only difference is the destination rect.
+         */
+        float bw = (float)(g_bbW ? g_bbW : CAP_W);
+        float bh = (float)(g_bbH ? g_bbH : CAP_H);
+        float fx = 0.0f, fy = 0.0f, fw = bw, fh = bh;
+
+        if (g_fitMode) {
+            float sx = bw / (float)CAP_W;
+            float sy = bh / (float)CAP_H;
+            float sc = (sx < sy) ? sx : sy;          /* uniform -> no distortion */
+            fw = (float)CAP_W * sc;
+            fh = (float)CAP_H * sc;
+            fx = (bw - fw) * 0.5f;
+            fy = (bh - fh) * 0.5f;
+            float black[4] = {0, 0, 0, 1};
+            ID3D11DeviceContext_ClearRenderTargetView(g_ctx, bdst, black);
+        }
+
         ID3D11DeviceContext_PSSetShader(g_ctx, g_psYuy2, 0, 0);
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &g_yuy2Srv);
         ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &bdst, 0);
-        D3D11_VIEWPORT vp = {0, 0, (float)(g_bbW ? g_bbW : CAP_W),
-                             (float)(g_bbH ? g_bbH : CAP_H), 0, 1};
+        D3D11_VIEWPORT vp = {fx, fy, fw, fh, 0, 1};
         ID3D11DeviceContext_RSSetViewports(g_ctx, 1, &vp);
         ID3D11DeviceContext_Draw(g_ctx, 4, 0);
         } else {
@@ -1830,6 +1864,34 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_KEYDOWN) {
         if (w == VK_ESCAPE) { g_running = FALSE; PostQuitMessage(0); return 0; }
         if (w == 'F') { ToggleFS(); return 0; }
+        /*
+         * V — swap the presentation clock, no flags and no config file.
+         *
+         * TEAR  (default): present on arrival, Independent Flip, ~1 ms present->
+         *       display. If the display is following our presents (G-Sync/FreeSync/
+         *       VRR, which requires tearing to be enabled) this is also TEAR-FREE.
+         *       VRR cannot engage without tearing, so leaving tearing on is a
+         *       precondition for smooth, lag-free output, not a compromise.
+         * VSYNC: Present(sync interval) — never tears even with no VRR, at the cost
+         *       of up to a refresh of extra latency. Use it if the panel does not
+         *       do VRR and the tearing bothers you more than the delay.
+         */
+        if (w == 'V') {
+            g_tear = !g_tear;
+            g_periodLocked = 0;      /* re-measure and re-arm the grid for the new mode */
+            g_measuredSrcMs = 0.0;
+            relock_target_panel(FALSE);
+            fprintf(stderr, "clock -> %s\n", g_tear ? "TEAR (present on arrival, VRR-friendly)"
+                                                   : "VSYNC (no tearing, extra latency)");
+            return 0;
+        }
+        if (w == 'A') {
+            g_fitMode = !g_fitMode;
+            fprintf(stderr, "fit -> %s\n", g_fitMode
+                    ? "FIT (pillarbox, correct geometry)"
+                    : "STRETCH (fills the panel, 34% wide on 21:9)");
+            return 0;
+        }
         /* Number keys 0-9 to switch device */
         if (w >= '0' && w <= '9') {
             int idx = w - '0';
@@ -2563,8 +2625,21 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                  * twice a second. Both numbers are derived from one rate, so this is
                  * still exactly one clock.
                  */
-                if (g_syncInterval && g_targetHz > 1.0) {
-                    g_presPeriodMs = (1000.0 / g_targetHz) * (double)g_syncInterval;
+                /*
+                 * USE THE TRUE RATIONAL RATE, NOT THE TRUNCATED INTEGER FIELD.
+                 *
+                 * g_targetHz comes from dmDisplayFrequency, which truncates: this
+                 * panel's integer field reads 59 while the rational from
+                 * QueryDisplayConfig is 59936/1000 = 59.936 Hz. Pacing to 59 Hz at
+                 * sync interval 1 gives a 16.9492 ms grid instead of 16.6845 ms --
+                 * 1.6% slow, so we present ~59.0 times a second against a 60.000 fps
+                 * source and drop a frame every second. That is a visible, steady
+                 * hitch, and it is exactly the class of error this module exists to
+                 * prevent. g_panelHzTrue is the measured rational.
+                 */
+                double useHz = (g_panelHzTrue > 1.0) ? g_panelHzTrue : g_targetHz;
+                if (g_syncInterval && useHz > 1.0) {
+                    g_presPeriodMs = (1000.0 / useHz) * (double)g_syncInterval;
                 } else {
                     g_presPeriodMs = g_measuredSrcMs > 0.0
                         ? g_measuredSrcMs
