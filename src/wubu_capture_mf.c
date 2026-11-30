@@ -101,6 +101,18 @@ static int g_tear = 1;
        ultrawide with no bars, costs 34% horizontal distortion on 21:9).
    1 = FIT, preserving aspect, pillarboxed. Toggled with the A key. */
 static int g_fitMode = 0;
+/*
+ * CAPTURE IDENTITY COUNTER.
+ *
+ * A field-paired / interlaced source can deliver 60 samples per second that carry
+ * only 30 distinct pictures. Neither the frame counter nor PresentMon can see that:
+ * presents really do happen 60x/s and the display really does change 60x/s. So hash
+ * each incoming frame and count how many are byte-identical to the previous one.
+ * A high ratio here is the "measures 60, looks like 30" fingerprint.
+ */
+static volatile LONG g_capIdentical = 0;
+static unsigned long long g_prevCapHash = 0;
+static int g_capDupArmed = 0;
 static int g_winW = 1280, g_winH = 720;
 static const int CAP_W = 1920, CAP_H = 1080;
 
@@ -186,16 +198,39 @@ static const char *g_vsSrc =
  *   Total texture work: ~7M ops instead of ~24.8M, and the image is sharper.
  */
 static const char *g_srcPsYuy2 =
-    /* Pass 1: raw YUY2 texel -> BGRA, one tap, at native 1920x1080.
-       This is the exact shader that was verified against the CPU reference. */
+    /*
+     * Pass 1: raw YUY2 texel -> BGRA at native 1920x1080.
+     *
+     * CHROMA INTERPOLATION. 4:2:2 stores one U/V pair per TWO luma samples, so the
+     * naive decode (px >> 1 and reuse the same chroma for both pixels, which is what
+     * this did) puts a hard colour step at every 2-pixel boundary. That is the
+     * documented behaviour of 4:2:2: "naive decoding produces hard chroma steps at
+     * 2-pixel boundaries" (Unreal's EChromaInterpolation), and it shows up as colour
+     * fringing / harsh edges on saturated, high-contrast detail -- the "crispiness".
+     *
+     * The standard fix is a 50/50 blend toward the NEXT chroma pair for the odd pixel
+     * of each pair, which is exactly what Unreal's Enabled_ mode does. Luma is
+     * untouched, so sharpness is preserved; only colour is smoothed where the source
+     * genuinely had no colour resolution.
+     *
+     * NOTE: the original single-tap version was verified against a CPU reference.
+     * The luma path and the colour matrix are unchanged; only the odd-pixel chroma
+     * differs, by design.
+     */
     "Texture2D tex:register(t0);"
     "float4 main(float4 pos:SV_POSITION, float2 uv:TEXCOORD):SV_TARGET{\n"
     "  int px = min(1919, (int)(uv.x * 1920.0));\n"
     "  int py = min(1079, (int)(uv.y * 1080.0));\n"
-    "  float4 t = tex.Load(int3(px >> 1, py, 0));\n"
-    "  float Y = ((px & 1) == 0) ? t.r : t.b;\n"
-    "  float U = t.g - 0.501961;\n"
-    "  float V = t.a - 0.501961;\n"
+    "  int cx = px >> 1;\n"
+    "  float4 t0 = tex.Load(int3(cx, py, 0));\n"
+    "  float U = t0.g - 0.501961;\n"
+    "  float V = t0.a - 0.501961;\n"
+    "  if ((px & 1) != 0) {\n"
+    "    float4 t1 = tex.Load(int3(min(cx + 1, 959), py, 0));\n"
+    "    U = 0.5 * (t0.g + t1.g) - 0.501961;\n"
+    "    V = 0.5 * (t0.a + t1.a) - 0.501961;\n"
+    "  }\n"
+    "  float Y = ((px & 1) == 0) ? t0.r : t0.b;\n"
     "  float R = Y + 1.57520 * V;\n"
     "  float G = Y - 0.18750 * U - 0.46875 * V;\n"
     "  float B = Y + 1.85645 * U;\n"
@@ -1299,12 +1334,14 @@ static void TickTitle(void) {
         char buf[320];
         snprintf(buf, sizeof buf,
             "WuBuCapture  %.1f fps (ren %ld/dup %ld)  lat %.1f/%.1f"
-            "  pres %.2f/%.1f/%.1f  work %.2f/%.2f  cap %.2f/%.1f  %s%.2fms",
+            "  pres %.2f/%.1f/%.1f  work %.2f/%.2f  cap %.2f/%.1f  capid %ld  %s%.2fms",
             /* fps, rendered, duplicate-slots, lat mean, lat p95,
                pres stdev, pres min, pres max, work p95, work max,
-               cap stdev, cap max, pacing authority label, target period */
+               cap stdev, cap max, identical-capture-frames, pacing authority label,
+               target period */
             fps, (long)g_renFrames, (long)g_dupRenders,
             lavg, lp95, ijit, imin, imax, w95, wmax, cjit, cmax,
+            (long)g_capIdentical,
             /* Name the clock. A bare "tgt 0.00ms" looks like a broken counter; it
                actually means "no self-pacer, the compositor owns vsync". */
             g_presPeriodMs > 0.0 ? (g_paceToPanel ? "tgt(panel) " : "tgt(src) ")
@@ -1346,6 +1383,25 @@ static DWORD WINAPI CaptureThread(void *arg) {
         IMFMediaBuffer_Lock(mb, &d, &ml, &cl);
 
         if (d && cl >= (DWORD)CAP_W * CAP_H * 2) {
+            /*
+             * Identity check on the RAW incoming frame, before it is copied: FNV-1a
+             * over every 257th byte (~16k samples of the 4.1 MB YUY2 frame, cheap
+             * enough for the capture thread which is blocked in ReadSample anyway).
+             * Byte-identical means the SOURCE gave us the same picture twice.
+             */
+            {
+                const unsigned char *p = (const unsigned char *)d;
+                DWORD nb = (DWORD)CAP_W * CAP_H * 2;
+                unsigned long long hh = 1469598103934665603ULL;
+                for (DWORD o = 0; o < nb; o += 257) {
+                    hh ^= (unsigned long long)p[o];
+                    hh *= 1099511628211ULL;
+                }
+                if (g_capDupArmed && hh == g_prevCapHash)
+                    InterlockedIncrement(&g_capIdentical);
+                g_prevCapHash = hh;
+                g_capDupArmed = 1;
+            }
             /* Copy YUY2 to write buffer — NO CPU conversion */
             int wi = g_wrIdx;
             memcpy(g_bufs[wi], d, (size_t)CAP_W * CAP_H * 2);
@@ -1561,6 +1617,23 @@ static HRESULT InitMF(int devIdx) {
     IMFAttributes_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
     IMFAttributes_SetGUID(mt, &MF_MT_SUBTYPE, &MFVideoFormat_YUY2);
     IMFAttributes_SetUINT64(mt, &MF_MT_FRAME_SIZE, ((UINT64)CAP_W<<32)|CAP_H);
+    /*
+     * ASK FOR PROGRESSIVE, EXPLICITLY.
+     *
+     * This was never set, so the interlace flag on the requested type was whatever
+     * the driver defaulted to. If the source is interlaced (1080i60) and a consumer
+     * asks for 60 fps without declaring/processing interlacing, the standard result
+     * is each field pair delivered as two "frames" that carry the SAME picture --
+     * i.e. 60 presents per second of 30 distinct images. That is exactly the
+     * "measures 60, looks like 30" symptom: frame counters and PresentMon are both
+     * satisfied because the presents and the display changes really do happen 60
+     * times a second; only the CONTENT repeats.
+     *
+     * MFVideoInterlace_Progressive = 2. If the card cannot deliver progressive it
+     * will refuse this type and we find out, rather than silently getting a
+     * field-paired stream.
+     */
+    IMFAttributes_SetUINT32(mt, &MF_MT_INTERLACE_MODE, 2 /* MFVideoInterlace_Progressive */);
     /*
      * Record what we actually negotiated. These feed the revolver, so the
      * pacing period is derived from the rate the DEVICE agreed to rather than
