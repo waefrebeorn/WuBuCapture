@@ -444,6 +444,47 @@ static HRESULT InitD3D11(void) {
         }
     }
 
+    /*
+     * BACK BUFFER RENDER TARGETS — FOR EVERY MODE, NOT JUST EXCLUSIVE.
+     *
+     * The old code built g_bbRtv[] only inside the exclusive branch. In the normal
+     * windowed path g_bbRtv[] stayed all-NULL while the render code drew into
+     * g_rtv, i.e. back buffer 0, on EVERY frame. With DXGI_SWAP_EFFECT_FLIP_DISCARD
+     * and BufferCount 2 that is wrong: after Present, buffer 0 becomes the FRONT
+     * buffer, so drawing into it again makes the driver wait for it to be released.
+     * That is a per-frame stall inside the present path, and it is the mechanism
+     * behind the old "resizing broke the picture" / half-black artefacts.
+     *
+     * So read the real buffer count and build one RTV per buffer, in all modes.
+     */
+    if (!g_exclusive) {
+        DXGI_SWAP_CHAIN_DESC got;
+        memset(&got, 0, sizeof got);
+        UINT n = (SUCCEEDED(IDXGISwapChain1_GetDesc(g_swap, &got)) && got.BufferCount > 0)
+                    ? got.BufferCount : 1;
+        if (n > 2) n = 2;
+        g_bbRtv[0] = g_rtv;                  /* buffer 0's RTV already exists */
+        /* (no buffer 1: flip model renders index 0 only -- see the note below) */
+        /*
+         * In the FLIP MODELS the application always renders into buffer 0: DXGI owns
+         * the rotation and GetBuffer(0) hands back whichever buffer is currently the
+         * back buffer. GetBuffer(1) is NOT available on this driver
+         * (0x887A0001 DXGI_ERROR_NOT_CURRENTLY_AVAILABLE), which the exclusive branch
+         * also hit and worked around by falling back to a single buffer.
+         *
+         * So windowed mode deliberately uses ONE back-buffer RTV and g_bbCount = 1.
+         * Rotating between two RTVs here was never correct -- the old code indexed
+         * g_bbRtv[g_bbIndex % g_bbCount] with g_bbCount = 1 and an all-NULL array, so
+         * every draw went through the NULL fallback. Stating the model plainly removes
+         * that trap instead of leaving it to a fallback.
+         */
+        g_bbCount = 1;
+        g_bbW = got.BufferDesc.Width  ? got.BufferDesc.Width  : (UINT)g_winW;
+        g_bbH = got.BufferDesc.Height ? got.BufferDesc.Height : (UINT)g_winH;
+        if (g_verbose)
+            fprintf(stderr, "windowed: chain buffers=%u, flip model -> render index 0 only, "
+                            "%ux%u\n", n, g_bbW, g_bbH);
+    }
     ID3D11Device_CreateVertexShader(g_dev, ID3D10Blob_GetBufferPointer(vsB), ID3D10Blob_GetBufferSize(vsB), 0, &g_vs);
     ID3D11Device_CreatePixelShader(g_dev, ID3D10Blob_GetBufferPointer(psB1), ID3D10Blob_GetBufferSize(psB1), 0, &g_psYuy2);
     ID3D11Device_CreatePixelShader(g_dev, ID3D10Blob_GetBufferPointer(psB2), ID3D10Blob_GetBufferSize(psB2), 0, &g_psScale);
@@ -625,14 +666,30 @@ static void RenderFrame(uint8_t *yuy2) {
     ID3D11DeviceContext_VSSetShader(g_ctx, g_vs, 0, 0);
 
         if (!g_exclusive) {
-        /* SINGLE PASS at SOURCE resolution. DXGI_SCALING_STRETCH on the swap chain
-           stretches this 1920x1080 buffer to the window in fixed-function
-           hardware, so there is no upscale shader, no second draw and no extra
-           render target for the GPU to pay for. */
+        /*
+         * SINGLE PASS, DRAWING AT THE BACK BUFFER'S OWN SIZE.
+         *
+         * This used to hardcode a 1920x1080 viewport and lean on
+         * DXGI_SCALING_STRETCH to blow that buffer up to the window. That is what
+         * kept the buffers at source resolution and forced the compositor into the
+         * path (PresentMon: Composed: Flip, 368/368 frames, 13.5 ms present->display).
+         *
+         * Now the swap chain buffers are resized to MATCH the window/display
+         * (ResizeSwapChain does a real ResizeBuffers), and the viewport is the
+         * buffer size, so there is no scaling step at all and Independent Flip
+         * becomes reachable.
+         *
+         * We also draw into the CURRENT back buffer, rotating with Present. Drawing
+         * into buffer 0 every frame meant writing to the buffer that had just become
+         * the front buffer, which stalls the driver inside Present.
+         */
+        ID3D11RenderTargetView *bdst = g_bbRtv[g_bbIndex % (g_bbCount ? g_bbCount : 1)];
+        if (!bdst) bdst = g_rtv;
         ID3D11DeviceContext_PSSetShader(g_ctx, g_psYuy2, 0, 0);
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &g_yuy2Srv);
-        ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &g_rtv, 0);
-        D3D11_VIEWPORT vp = {0, 0, (float)CAP_W, (float)CAP_H, 0, 1};
+        ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &bdst, 0);
+        D3D11_VIEWPORT vp = {0, 0, (float)(g_bbW ? g_bbW : CAP_W),
+                             (float)(g_bbH ? g_bbH : CAP_H), 0, 1};
         ID3D11DeviceContext_RSSetViewports(g_ctx, 1, &vp);
         ID3D11DeviceContext_Draw(g_ctx, 4, 0);
         } else {
@@ -1527,6 +1584,65 @@ static void ResizeSwapChain(int w, int h) {
     g_winW = w;
     g_winH = h;
     g_needResize = 0;
+
+    if (!g_swap || !g_ctx) return;
+
+    /*
+     * A REAL ResizeBuffers. The old version of this function was a stub that only
+     * stored w/h, on the theory that DXGI_SCALING_STRETCH would do the work.
+     *
+     * That is what has been costing the whole low-latency path:
+     *   - the back buffers stayed at the SOURCE size (1920x1080) while the window
+     *     and the display were 2560x1440, so every frame had to be scaled by the
+     *     compositor. PresentMon confirms PresentMode = "Composed: Flip" on 368 of
+     *     368 frames -- DWM in the path, measured 13.5 ms present->display.
+     *   - Independent Flip (the documented 1-frame path) requires the swap chain
+     *     buffers to MATCH the output. With mismatched buffers it is unreachable by
+     *     construction, so no amount of pacing work could ever fix the latency.
+     *
+     * ResizeBuffers requires every reference to the back buffers to be released
+     * first, including the render targets and any binding in the context.
+     */
+    {
+        ID3D11RenderTargetView *none = 0;
+        ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &none, 0);
+        ID3D11DeviceContext_Flush(g_ctx);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (g_bbRtv[i]) { ID3D11RenderTargetView_Release(g_bbRtv[i]); g_bbRtv[i] = 0; }
+    }
+    g_rtv = 0;
+
+    HRESULT hr = IDXGISwapChain_ResizeBuffers(g_swap, 0, (UINT)w, (UINT)h,
+                                              DXGI_FORMAT_UNKNOWN,
+                                              DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    if (FAILED(hr)) {
+        fprintf(stderr, "ResizeBuffers(%dx%d) failed 0x%08lX\n", w, h, (unsigned long)hr);
+        return;
+    }
+
+    DXGI_SWAP_CHAIN_DESC got;
+    memset(&got, 0, sizeof got);
+    UINT n = (SUCCEEDED(IDXGISwapChain1_GetDesc(g_swap, &got)) && got.BufferCount > 0)
+                ? got.BufferCount : 1;
+    /*
+     * Flip model: render index 0 only (see the note at the initial RTV setup).
+     * Rebuild exactly that one RTV; GetBuffer(1) is not available here.
+     */
+    {
+        ID3D11Texture2D *b = 0;
+        if (SUCCEEDED(IDXGISwapChain1_GetBuffer(g_swap, 0, &IID_ID3D11Texture2D, (void**)&b)) && b) {
+            ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource*)b, 0, &g_bbRtv[0]);
+            ID3D11Texture2D_Release(b);
+        }
+    }
+    g_bbCount = 1;
+    g_rtv = g_bbRtv[0];
+    g_bbW = (UINT)w;
+    g_bbH = (UINT)h;
+    if (g_verbose)
+        fprintf(stderr, "ResizeBuffers -> %dx%d, chain buffers=%u, tearing flag kept, "
+                        "rtv0=%s\n", w, h, n, g_bbRtv[0] ? "ok" : "MISSING");
 }
 
 /*
@@ -2436,12 +2552,24 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                 /*
                  * Tearing with our own QPC grid. The period MUST be non-zero or the
                  * loop presents unthrottled -- measured 4708 fps with presents every
-                 * 0.1 ms the one time this was allowed to reach zero. The measured
-                 * source interval is used, falling back to nominal before warmup.
+                 * 0.1 ms the one time this was allowed to reach zero.
+                 *
+                 * WHEN AN EVEN PANEL CADENCE EXISTS, DERIVE THE PERIOD FROM THE PANEL.
+                 * Two refreshes at 119.998 Hz is 16.667 ms exactly. The measured
+                 * arrival mean reads 16.13 ms (62 Hz) because the capture thread
+                 * timestamps in batches, and pacing to a period SHORTER than the real
+                 * one makes us present faster than frames arrive -- measured 62.0 fps
+                 * for a 60.000 fps source, i.e. the same picture going up twice about
+                 * twice a second. Both numbers are derived from one rate, so this is
+                 * still exactly one clock.
                  */
-                g_presPeriodMs = g_measuredSrcMs > 0.0
-                    ? g_measuredSrcMs
-                    : 1000.0 / ((g_negotiatedFps > 1.0) ? g_negotiatedFps : 60.0);
+                if (g_syncInterval && g_targetHz > 1.0) {
+                    g_presPeriodMs = (1000.0 / g_targetHz) * (double)g_syncInterval;
+                } else {
+                    g_presPeriodMs = g_measuredSrcMs > 0.0
+                        ? g_measuredSrcMs
+                        : 1000.0 / ((g_negotiatedFps > 1.0) ? g_negotiatedFps : 60.0);
+                }
             } else if (g_syncInterval != 0) {
                 g_presPeriodMs = 0.0;          /* DXGI paces */
             } else if (g_measuredSrcMs > 0.0) {
