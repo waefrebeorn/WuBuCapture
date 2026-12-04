@@ -27,6 +27,8 @@
 #include "gen/decode_spv.h"
 #include "gen/blit_vert_spv.h"
 #include "gen/blit_frag_spv.h"
+#include "gen/blockdiff_spv.h"
+#include "wubu_cadence.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +84,22 @@ struct wubu_vk {
     VkFence           fence[MAX_FRAMES_IN_FLIGHT];
     uint32_t          frame;
     uint32_t          lastImage;
+
+    /* duplicate-frame detection: feeds wubu_cadence so the REAL content rate is
+       known before anything tries to generate frames (a console saying 60 fps while
+       drawing 30 sends A A B B). */
+    VkImage        prevImg;  VkDeviceMemory prevMem;  VkImageView prevView;
+    VkBuffer       statsBuf; VkDeviceMemory statsMem;         /* 16 B, SSBO + transfer src */
+    VkBuffer       statsStg[MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory statsStgMem[MAX_FRAMES_IN_FLIGHT];
+    void          *statsStgPtr[MAX_FRAMES_IN_FLIGHT];
+    VkDescriptorSetLayout setLayoutD;
+    VkDescriptorSet    descD;
+    VkPipelineLayout   diffLayout;
+    VkPipeline         diffPipe;
+    struct wubu_cadence *cad;
+    wubu_vk_content     content;
+    int                frameNo;
 
     int               srcW, srcH;
     int               fitMode;
@@ -411,6 +429,10 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
     if (make_image(c, (uint32_t)srcW, (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                    &c->rgbaImg, &c->rgbaMem, &c->rgbaView, VK_IMAGE_ASPECT_COLOR_BIT)) goto fail;
+    /* previous decoded frame, to diff against (sampled + copy destination) */
+    if (make_image(c, (uint32_t)srcW, (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   &c->prevImg, &c->prevMem, &c->prevView, VK_IMAGE_ASPECT_COLOR_BIT)) goto fail;
 
     /* staging ring: one tight YUY2 frame, host visible + coherent */
     {
@@ -439,6 +461,46 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         if (r != VK_SUCCESS) { seterr(c, "vkMapMemory(staging)", r); goto fail; }
     }
 
+    /* stats: 16 B, written by the diff compute, copied to host memory once a frame */
+    {
+        VkBufferCreateInfo bi; memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 16;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        r = vkCreateBuffer(c->dev, &bi, NULL, &c->statsBuf);
+        if (r != VK_SUCCESS) { seterr(c, "vkCreateBuffer(stats)", r); goto fail; }
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->dev, c->statsBuf, &mr);
+        uint32_t mt = find_mem(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) { seterr(c, "no device local memory for stats", 0); goto fail; }
+        VkMemoryAllocateInfo ma; memset(&ma, 0, sizeof(ma));
+        ma.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ma.allocationSize = mr.size; ma.memoryTypeIndex = mt;
+        r = vkAllocateMemory(c->dev, &ma, NULL, &c->statsMem);
+        if (r != VK_SUCCESS) { seterr(c, "vkAllocateMemory(stats)", r); goto fail; }
+        vkBindBufferMemory(c->dev, c->statsBuf, c->statsMem, 0);
+
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        for (int k = 0; k < MAX_FRAMES_IN_FLIGHT; k++) {
+            r = vkCreateBuffer(c->dev, &bi, NULL, &c->statsStg[k]);
+            if (r != VK_SUCCESS) { seterr(c, "vkCreateBuffer(stats staging)", r); goto fail; }
+            vkGetBufferMemoryRequirements(c->dev, c->statsStg[k], &mr);
+            mt = find_mem(c, mr.memoryTypeBits,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mt == UINT32_MAX) { seterr(c, "no host coherent memory for stats", 0); goto fail; }
+            ma.allocationSize = mr.size; ma.memoryTypeIndex = mt;
+            r = vkAllocateMemory(c->dev, &ma, NULL, &c->statsStgMem[k]);
+            if (r != VK_SUCCESS) { seterr(c, "vkAllocateMemory(stats staging)", r); goto fail; }
+            vkBindBufferMemory(c->dev, c->statsStg[k], c->statsStgMem[k], 0);
+            r = vkMapMemory(c->dev, c->statsStgMem[k], 0, VK_WHOLE_SIZE, 0, &c->statsStgPtr[k]);
+            if (r != VK_SUCCESS) { seterr(c, "vkMapMemory(stats)", r); goto fail; }
+            memset(c->statsStgPtr[k], 0, 16);
+        }
+    }
+
+    c->cad = wubu_cad_create(2.0);
+    if (!c->cad) { seterr(c, "wubu_cad_create", 0); goto fail; }
+
     /* descriptor layouts */
     {
         VkDescriptorSetLayoutBinding b[2];
@@ -459,6 +521,18 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         li.bindingCount = 1;
         r = vkCreateDescriptorSetLayout(c->dev, &li, NULL, &c->setLayoutG);
         if (r != VK_SUCCESS) { seterr(c, "vkCreateDescriptorSetLayout(graphics)", r); goto fail; }
+
+        /* duplicate-frame diff: current + previous frame samplers, and the stats SSBO */
+        memset(b, 0, sizeof(b));
+        b[0].binding = 0; b[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[0].descriptorCount = 1; b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        b[1].binding = 1; b[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[1].descriptorCount = 1; b[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        b[2].binding = 2; b[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[2].descriptorCount = 1; b[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        li.bindingCount = 3;
+        r = vkCreateDescriptorSetLayout(c->dev, &li, NULL, &c->setLayoutD);
+        if (r != VK_SUCCESS) { seterr(c, "vkCreateDescriptorSetLayout(diff)", r); goto fail; }
     }
 
     /* pipelines */
@@ -485,6 +559,25 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         cp.layout = c->compLayout;
         r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &cp, NULL, &c->compPipe);
         if (r != VK_SUCCESS) { seterr(c, "vkCreateComputePipelines", r); goto fail; }
+
+        {
+            VkShaderModule sDiff = mkshader(c, blockdiff_spv, sizeof(blockdiff_spv));
+            if (!sDiff) goto fail;
+            VkPipelineLayoutCreateInfo dl; memset(&dl, 0, sizeof(dl));
+            dl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            dl.setLayoutCount = 1; dl.pSetLayouts = &c->setLayoutD;
+            r = vkCreatePipelineLayout(c->dev, &dl, NULL, &c->diffLayout);
+            if (r != VK_SUCCESS) { seterr(c, "vkCreatePipelineLayout(diff)", r); goto fail; }
+            VkComputePipelineCreateInfo dp; memset(&dp, 0, sizeof(dp));
+            dp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            dp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            dp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            dp.stage.module = sDiff; dp.stage.pName = "main";
+            dp.layout = c->diffLayout;
+            r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &dp, NULL, &c->diffPipe);
+            if (r != VK_SUCCESS) { seterr(c, "vkCreateComputePipelines(diff)", r); goto fail; }
+            vkDestroyShaderModule(c->dev, sDiff, NULL);
+        }
 
         VkPushConstantRange pcr;
         memset(&pcr, 0, sizeof(pcr));
@@ -569,15 +662,16 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
 
     /* descriptor pool + sets */
     {
-        VkDescriptorPoolSize ps[2];
+        VkDescriptorPoolSize ps[3];
         memset(ps, 0, sizeof(ps));
-        ps[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ps[0].descriptorCount = 4;
+        ps[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ps[0].descriptorCount = 8;
         ps[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; ps[1].descriptorCount = 2;
+        ps[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ps[2].descriptorCount = 2;
         VkDescriptorPoolCreateInfo pi;
         memset(&pi, 0, sizeof(pi));
         pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        pi.maxSets = 4;
-        pi.poolSizeCount = 2;
+        pi.maxSets = 6;
+        pi.poolSizeCount = 3;
         pi.pPoolSizes = ps;
         r = vkCreateDescriptorPool(c->dev, &pi, NULL, &c->descPool);
         if (r != VK_SUCCESS) { seterr(c, "vkCreateDescriptorPool", r); goto fail; }
@@ -593,6 +687,10 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         ai2.pSetLayouts = &c->setLayoutG;
         r = vkAllocateDescriptorSets(c->dev, &ai2, &c->descG);
         if (r != VK_SUCCESS) { seterr(c, "vkAllocateDescriptorSets(graphics)", r); goto fail; }
+
+        ai2.pSetLayouts = &c->setLayoutD;
+        r = vkAllocateDescriptorSets(c->dev, &ai2, &c->descD);
+        if (r != VK_SUCCESS) { seterr(c, "vkAllocateDescriptorSets(diff)", r); goto fail; }
 
         VkDescriptorImageInfo ii[3];
         memset(ii, 0, sizeof(ii));
@@ -615,6 +713,33 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         w[2].dstSet = c->descG; w[2].dstBinding = 0; w[2].descriptorCount = 1;
         w[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[2].pImageInfo = &ii[2];
         vkUpdateDescriptorSets(c->dev, 3, w, 0, NULL);
+
+        VkDescriptorImageInfo di[2];
+        memset(di, 0, sizeof(di));
+        di[0].sampler = c->sampNear; di[0].imageView = c->rgbaView;
+        /* GENERAL, not SHADER_READ_ONLY: the diff pass runs immediately after the
+           decode, while rgba is still in GENERAL, and a descriptor declaring a
+           different layout than the image is actually in is invalid usage that
+           silently reads garbage on some drivers. Sampling from GENERAL is legal. */
+        di[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        di[1].sampler = c->sampNear; di[1].imageView = c->prevView;
+        di[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorBufferInfo bi2;
+        memset(&bi2, 0, sizeof(bi2));
+        bi2.buffer = c->statsBuf; bi2.offset = 0; bi2.range = 16;
+        VkWriteDescriptorSet wd[3];
+        memset(wd, 0, sizeof(wd));
+        for (int k = 0; k < 2; k++) {
+            wd[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wd[k].dstSet = c->descD; wd[k].dstBinding = (uint32_t)k; wd[k].descriptorCount = 1;
+            wd[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wd[k].pImageInfo = &di[k];
+        }
+        wd[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wd[2].dstSet = c->descD; wd[2].dstBinding = 2; wd[2].descriptorCount = 1;
+        wd[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wd[2].pBufferInfo = &bi2;
+        vkUpdateDescriptorSets(c->dev, 3, wd, 0, NULL);
     }
 
     /* command pool, buffers, sync */
@@ -679,6 +804,20 @@ void wubu_vk_destroy(wubu_vk *c) {
         }
         if (c->cmdPool) vkDestroyCommandPool(c->dev, c->cmdPool, NULL);
         destroy_swapchain(c);
+        if (c->cad) wubu_cad_destroy(c->cad);
+        for (int k = 0; k < MAX_FRAMES_IN_FLIGHT; k++) {
+            if (c->statsStgPtr[k]) vkUnmapMemory(c->dev, c->statsStgMem[k]);
+            if (c->statsStg[k]) vkDestroyBuffer(c->dev, c->statsStg[k], NULL);
+            if (c->statsStgMem[k]) vkFreeMemory(c->dev, c->statsStgMem[k], NULL);
+        }
+        if (c->statsBuf) vkDestroyBuffer(c->dev, c->statsBuf, NULL);
+        if (c->statsMem) vkFreeMemory(c->dev, c->statsMem, NULL);
+        if (c->prevView) vkDestroyImageView(c->dev, c->prevView, NULL);
+        if (c->prevImg) vkDestroyImage(c->dev, c->prevImg, NULL);
+        if (c->prevMem) vkFreeMemory(c->dev, c->prevMem, NULL);
+        if (c->diffPipe) vkDestroyPipeline(c->dev, c->diffPipe, NULL);
+        if (c->diffLayout) vkDestroyPipelineLayout(c->dev, c->diffLayout, NULL);
+        if (c->setLayoutD) vkDestroyDescriptorSetLayout(c->dev, c->setLayoutD, NULL);
         if (c->rp) vkDestroyRenderPass(c->dev, c->rp, NULL);
         if (c->gfxPipe) vkDestroyPipeline(c->dev, c->gfxPipe, NULL);
         if (c->compPipe) vkDestroyPipeline(c->dev, c->compPipe, NULL);
@@ -736,6 +875,31 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     vkWaitForFences(c->dev, 1, &c->fence[c->frame], VK_TRUE, 100000000ULL);
     vkResetFences(c->dev, 1, &c->fence[c->frame]);
 
+    /*
+     * CADENCE: the fence just waited on belongs to the frame that used THIS slot,
+     * so its stats copy has landed and reading it now cannot race the GPU. That
+     * is a two-frame-old measurement -- irrelevant for a rate measured over ~30
+     * frames, and it keeps the read off the critical path (no extra wait).
+     */
+    if (c->frameNo >= MAX_FRAMES_IN_FLIGHT) {
+        const uint32_t *st = (const uint32_t *)c->statsStgPtr[c->frame];
+        int bw = (c->srcW + 15) / 16, bh = (c->srcH + 15) / 16;
+        int nblocks = bw * bh;
+        double maxd  = (double)st[0] / 256.0;
+        double meand = nblocks ? ((double)st[1] / 256.0) / (double)nblocks : 0.0;
+        LARGE_INTEGER qn;
+        QueryPerformanceCounter(&qn);
+        wubu_cad_result cr;
+        wubu_cad_frame(c->cad, maxd, meand, (double)qn.QuadPart / (double)f.QuadPart, &cr);
+        c->content.isNew        = cr.isNew;
+        c->content.period       = cr.period;
+        c->content.held         = cr.held;
+        c->content.contentHz    = cr.contentHz;
+        c->content.line         = cr.line;
+        c->content.maxBlockDiff = maxd;
+        c->content.meanBlockDiff= meand;
+    }
+
     /* tight copy: the device may hand us padded rows */
     if (!pitch || pitch == c->srcW * 2) {
         memcpy(c->stagingPtr, yuy2, (size_t)c->srcBytes);
@@ -765,6 +929,18 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     bb.size = VK_WHOLE_SIZE;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, NULL, 1, &bb, 0, NULL);
+
+    /* stats must start at zero for this frame's atomics */
+    vkCmdFillBuffer(cb, c->statsBuf, 0, 16, 0);
+    {
+        VkMemoryBarrier mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
 
     /* yuy2 image UNDEFINED/GENERAL -> TRANSFER_DST (first use discards old layout) */
     {
@@ -834,6 +1010,23 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->compLayout, 0, 1, &c->descC, 0, NULL);
     vkCmdDispatch(cb, (uint32_t)((c->srcW + 7) / 8), (uint32_t)((c->srcH + 7) / 8), 1);
 
+    /* DIFF PASS: how different is this frame from the previous one? Runs in the
+       same compute queue right after the decode, while the rgba image is still in
+       GENERAL (legal to sample), so it costs one extra barrier, not one extra
+       frame of latency. */
+    {
+        VkMemoryBarrier mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->diffPipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->diffLayout, 0, 1, &c->descD, 0, NULL);
+    vkCmdDispatch(cb, (uint32_t)((c->srcW + 15) / 16), (uint32_t)((c->srcH + 15) / 16), 1);
+
     /* compute write -> fragment read */
     {
         VkImageMemoryBarrier ib;
@@ -891,6 +1084,80 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(cb);
 
+    /* stats -> host-visible staging for this slot */
+    {
+        VkMemoryBarrier mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        VkBufferCopy bc;
+        bc.srcOffset = 0; bc.dstOffset = 0; bc.size = 16;
+        vkCmdCopyBuffer(cb, c->statsBuf, c->statsStg[c->frame], 1, &bc);
+    }
+
+    /* this frame becomes "previous" for the next diff. The rgba image is left in
+       TRANSFER_SRC at frame end; the decode's UNDEFINED -> GENERAL barrier discards
+       it next frame, which is exactly right because it is about to be rewritten. */
+    {
+        VkImageMemoryBarrier ib[2];
+        memset(ib, 0, sizeof(ib));
+        ib[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ib[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        ib[0].srcQueueFamilyIndex = ib[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib[0].image = c->rgbaImg;
+        ib[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib[0].subresourceRange.levelCount = 1;
+        ib[0].subresourceRange.layerCount = 1;
+        ib[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        ib[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+        ib[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib[1].oldLayout = (c->frameNo == 0) ? VK_IMAGE_LAYOUT_UNDEFINED
+                                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ib[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ib[1].srcQueueFamilyIndex = ib[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib[1].image = c->prevImg;
+        ib[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib[1].subresourceRange.levelCount = 1;
+        ib[1].subresourceRange.layerCount = 1;
+        ib[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, ib);
+
+        VkImageCopy ic;
+        memset(&ic, 0, sizeof(ic));
+        ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.srcSubresource.layerCount = 1;
+        ic.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.dstSubresource.layerCount = 1;
+        ic.extent.width = (uint32_t)c->srcW;
+        ic.extent.height = (uint32_t)c->srcH;
+        ic.extent.depth = 1;
+        vkCmdCopyImage(cb, c->rgbaImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       c->prevImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+
+        /* back to sampled for the next frame's diff pass */
+        VkImageMemoryBarrier back;
+        memset(&back, 0, sizeof(back));
+        back.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        back.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        back.srcQueueFamilyIndex = back.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        back.image = c->prevImg;
+        back.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        back.subresourceRange.levelCount = 1;
+        back.subresourceRange.layerCount = 1;
+        back.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        back.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &back);
+    }
+
     vkEndCommandBuffer(cb);
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -921,10 +1188,17 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     QueryPerformanceCounter(&t1);
     if (outPresentMs) *outPresentMs = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
 
+    c->frameNo++;
     c->frame = (c->frame + 1) % MAX_FRAMES_IN_FLIGHT;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) return 1;
     if (r != VK_SUCCESS) { seterr(c, "vkQueuePresentKHR", (int)r); return 2; }
     return 0;
+}
+
+void wubu_vk_content_get(wubu_vk *c, wubu_vk_content *out) {
+    if (!out) return;
+    if (!c) { memset(out, 0, sizeof(*out)); return; }
+    *out = c->content;
 }
 
 const char *wubu_vk_note(const wubu_vk *c) {

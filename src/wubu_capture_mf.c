@@ -1714,7 +1714,27 @@ static void TickTitle(void) {
         if (g_mfMax > -1e17)
             snprintf(mfq, sizeof mfq, "mfq %.1f+%.1f", g_mfMin, g_mfMax - g_mfMin);
 
-        char buf[400];
+        /*
+         * WHAT THE CONTENT IS ACTUALLY DOING (Vulkan path only).
+         *
+         * The capture source reports its own frame rate, and a console drawing 30
+         * fps inside a 60 Hz signal reports 60. This field is measured from the
+         * pixels: cnet = real content rate, p = repeat period (2 means A A B B),
+         * h = the learned rhythm made the call, d = max/mean 16x16 block diff.
+         */
+        char cnet[80] = "cnet n/a";
+        if (g_vkctx) {
+            wubu_vk_content ct;
+            wubu_vk_content_get(g_vkctx, &ct);
+            if (ct.contentHz > 0.0)
+                snprintf(cnet, sizeof cnet, "cnet %.1fHz p%d%s d%.1f/%.1f",
+                         ct.contentHz, ct.period, ct.held ? "h" : "",
+                         ct.maxBlockDiff, ct.meanBlockDiff);
+            else
+                snprintf(cnet, sizeof cnet, "cnet . d%.1f/%.1f", ct.maxBlockDiff, ct.meanBlockDiff);
+        }
+
+        char buf[480];
         /* What DXGI says the display pipeline did (src/wubu_sc.c). */
         char scbuf[96];
         wubu_sc_note(g_sc, scbuf, sizeof scbuf);
@@ -1736,7 +1756,7 @@ static void TickTitle(void) {
         snprintf(buf, sizeof buf,
             "WuBuCapture  %.1f fps (ren %ld/dup %ld)  lat %.1f/%.1f -> %.1f/%.1f"
             "  pres %.2f/%.1f/%.1f  work %.1f/%.1f  up %.2f/%.2f dr %.2f/%.2f"
-            "  cap %.2f/%.1f  capid %ld  %s  %s  %s  %s",
+            "  cap %.2f/%.1f  capid %ld  %s  %s  %s  %s  %s",
             /* fps, rendered, duplicate-slots,
                age-at-draw mean/p95, age-at-Present-return mean/p95,
                pres stdev, pres min, pres max, work p95, work max,
@@ -1746,7 +1766,7 @@ static void TickTitle(void) {
             fps, (long)g_renFrames, (long)g_dupRenders,
             lavg, lp95, pavg, pp95, ijit, imin, imax, w95, wmax,
             u95, umax, d95, dmax, cjit, cmax,
-            (long)g_capIdentical, clock, scbuf, devbuf, mfq);
+            (long)g_capIdentical, clock, scbuf, devbuf, mfq, cnet);
         SetWindowTextA(g_hwnd, buf);
 
         /*

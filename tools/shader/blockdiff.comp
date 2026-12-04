@@ -1,0 +1,68 @@
+#version 450
+/*
+ * blockdiff.comp -- measure how much this frame differs from the previous one.
+ *
+ * Feeds wubu_cadence: is this frame new content, or the card repeating the last
+ * one? A console claiming 60 fps while drawing 30 sends A A B B, and the only way
+ * to see that is to compare frames.
+ *
+ * One workgroup per 16x16 PIXEL BLOCK (16x16 threads), and the comparison is on
+ * BLOCK MEANS, not per-pixel values, for the reason the reference gives: block
+ * averaging suppresses per-pixel capture noise, while the max over blocks still
+ * catches small local motion -- a character walking across a static background
+ * barely moves a global mean.
+ *
+ * Two numbers come out, both 0..255 luma on a fixed 1/256 grid:
+ *   maxQ   largest block difference   -- the decision stat (threshold 2.0/255)
+ *   sumQ   sum of block differences   -- mean = sumQ/blocks, used by the
+ *                                        learned two-band rule when a stream is
+ *                                        not bit-exact (a re-encode carries noise)
+ *
+ * Cost: two full-frame reads per captured frame (~16.6 MB at 1920x1080), which is
+ * a few hundredths of a millisecond on this card.
+ */
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D uCur;
+layout(binding = 1) uniform sampler2D uPrev;
+
+layout(binding = 2, std430) buffer Stats {
+    uint maxQ;    /* max  block diff, quantised x256 */
+    uint sumQ;    /* sum  of block diffs, quantised x256 */
+    uint blocks;  /* reserved: set by the CPU */
+    uint pad;
+} st;
+
+shared float sdiff[256];
+
+float luma_of(vec3 c) {
+    /* Rec.709 coefficients: the decode already produced display-referred RGB in
+       Rec.709 primaries, so this is the matching luma. */
+    return dot(c, vec3(0.2126, 0.7152, 0.0722)) * 255.0;
+}
+
+void main() {
+    ivec2 gid  = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dimC = textureSize(uCur, 0);
+    ivec2 dimP = textureSize(uPrev, 0);
+    uint  tid  = gl_LocalInvocationIndex;
+
+    float lc = luma_of(texelFetch(uCur,  clamp(gid, ivec2(0), dimC - 1), 0).rgb);
+    float lp = luma_of(texelFetch(uPrev, clamp(gid, ivec2(0), dimP - 1), 0).rgb);
+
+    sdiff[tid] = lc - lp;
+    barrier();
+
+    /* 256 -> 1 reduction; 256 is a power of two, so the halving is exact. */
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sdiff[tid] += sdiff[tid + s];
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float diff = abs(sdiff[0] / 256.0);
+        uint q = uint(diff * 256.0 + 0.5);
+        atomicMax(st.maxQ, q);
+        atomicAdd(st.sumQ, q);
+    }
+}

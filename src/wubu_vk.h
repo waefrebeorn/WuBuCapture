@@ -44,4 +44,27 @@ int      wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, dou
 
 /* One-line state for the window title: device name, present mode, image count. */
 const char *wubu_vk_note(const wubu_vk *c);
+
+/*
+ * WHAT THE SIGNAL IS ACTUALLY DOING
+ *
+ * A console or app that claims 60 fps while drawing 30 sends the same 60 Hz
+ * signal with every real frame twice (A A B B). The capture source's frame rate
+ * therefore says nothing about the content, and generating frames without knowing
+ * this produces interpolations of two identical frames.
+ *
+ * These numbers come from a per-frame 16x16 block diff of this frame against the
+ * previous one (see tools/shader/blockdiff.comp and src/wubu_cadence.c).
+ */
+typedef struct {
+    int    isNew;          /* 1 = this frame is new content, 0 = repeat */
+    int    period;         /* 1 = every frame new, 2 = 30 fps in 60, 3 = 20 fps, 0 = unsteady */
+    int    held;           /* 1 = the learned rhythm, not the measurement, decided */
+    double contentHz;      /* measured rate of NEW frames (0 until known) */
+    double maxBlockDiff;   /* largest 16x16 block difference, 0..255 */
+    double meanBlockDiff;  /* mean block difference, 0..255 */
+    double line;           /* learned two-band threshold (0 = fixed rule in use) */
+} wubu_vk_content;
+
+void wubu_vk_content_get(wubu_vk *c, wubu_vk_content *out);
 #endif
