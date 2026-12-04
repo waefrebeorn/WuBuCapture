@@ -24,10 +24,14 @@
 #include <windows.h>
 
 #include "wubu_vk.h"
+#include "wubu_osd.h"
+#include <math.h>
 #include "gen/decode_spv.h"
 #include "gen/blit_vert_spv.h"
 #include "gen/blit_frag_spv.h"
 #include "gen/blockdiff_spv.h"
+#include "gen/tv_spv.h"
+#include "gen/mcfi_spv.h"
 #include "wubu_cadence.h"
 
 #include <stdio.h>
@@ -97,6 +101,56 @@ struct wubu_vk {
     VkDescriptorSet    descD;
     VkPipelineLayout   diffLayout;
     VkPipeline         diffPipe;
+    /* F1 TV-demo chain: interpolated/sharpen/colour output image plus the two
+       frames the interpolation needs (last real frame, and a held new frame). */
+    VkImage        demoImg;     VkDeviceMemory demoMem;     VkImageView demoView;
+    VkImage        prevRealImg; VkDeviceMemory prevRealMem; VkImageView prevRealView;
+    VkImage        pendingImg;  VkDeviceMemory pendingMem;  VkImageView pendingView;
+    int            prevRealValid, pendingValid;
+    VkDescriptorSetLayout setLayoutT;
+    VkDescriptorSet    descT1, descT2, descG2, descM;
+    VkPipelineLayout   tvLayout;
+    VkPipeline         tvPipe;
+    VkPipeline         mcfiPipe;       /* block-matching interpolation into pending */
+    VkImageLayout      pendLayout;
+    int                mcfiOff;        /* WUBU_MCFI=0: A/B the interpolator off */     /* pending's current layout; a wrong oldLayout stalls the driver */
+    int                demoOn;
+    float              tvSharpen, tvSat;
+    int                demoBlend, demoUsePending;
+    /* FIXED-RATIO FRAME GENERATION (100 Hz panel, 60 Hz source = 5:3).
+       With a faster panel, holding each 60 fps frame for 1.667 refreshes is the
+       judder: the picture is held 2,2,1 refreshes. Generating the missing output
+       frames makes every refresh carry its own frame, and a FIFO swapchain then
+       lands each present on a scan boundary, which is what removes the tearing. */
+    unsigned long long presents;   /* output frames actually presented */
+    int                genOn;
+    double             outHz;          /* panel refresh, 0 = derive from presents */
+    double             genAcc;         /* fractional output frames owed so far */
+    double             genLastT;
+    double             genSrcMs;       /* MEASURED source frame interval, not a guess */
+    double             genLastSrc;     /* last capture arrival stamp (ms) */
+    double             genPhase;       /* display-time position between prevReal and cur, 0..1 */
+    double             motionGate;     /* maxBlockDiff above which blending would smear */
+    double             genNextT;       /* deadline for the next generated present (s) */
+    int                osdInit;
+    double             osdUntil;       /* OSD display deadline (s), 0 = none */
+    VkImage            osdImg;         /* CPU-written RGBA the compute pass composites */
+    VkDeviceMemory     osdMem;
+    VkBuffer           osdStg;
+    VkDeviceMemory     osdStgMem;
+    VkImageLayout      osdLayout;
+    VkImageView        osdView;
+    void              *osdPtr;
+    uint32_t           osdW, osdH;
+    char               osdL1[48], osdL2[64];
+    int                osdAccent;
+    double             lastPresT, paceSum, paceSum2, paceMax;
+    unsigned long long paceN, paceOn;
+    unsigned long long presAll, presBlend;   /* how often an interpolated frame was shown */
+    int                genCap;         /* max presents per source frame for this ratio */
+    VkPresentModeKHR   wantMode;
+    VkCommandBuffer    cmdGen[MAX_FRAMES_IN_FLIGHT];
+
     struct wubu_cadence *cad;
     wubu_vk_content     content;
     int                frameNo;
@@ -106,6 +160,141 @@ struct wubu_vk {
     char              note[192];
     char              errmsg[256];
 };
+
+/* seconds from the performance counter; the gen accumulator is timed against it */
+static double qpc_dbl(void) {
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart / (double)f.QuadPart;
+}
+
+/*
+ * ON-SCREEN FEEDBACK, TELEVISION STYLE.
+ *
+ * History worth keeping: this started as vkCmdClearAttachments("two rectangles"),
+ * which is why F1 produced a big black box over the game. A TV says "HDMI 3",
+ * "MOVIE", "GAME" with a soft translucent pill and clean lettering -- so the pill
+ * and the text are rasterised on the CPU (wubu_osd.c) into an RGBA image, and the
+ * TV compute pass composites it with real alpha. No second pipeline, no blend
+ * state, no font shader.
+ *
+ * The image is host-visible, so showing a message is a memcpy; the device is
+ * idled first because the GPU may still be sampling the previous message.
+ */
+static void osd_upload(wubu_vk *c, const char *l1, const char *l2, int accent) {
+    if (!c->osdPtr || !c->osdView || !c->osdStg) return;
+    uint32_t *px = (uint32_t *)c->osdPtr;
+    wubu_osd_draw(px, (int)c->osdW, (int)c->osdH, l1, l2, accent);
+    /* wubu_osd writes 0xAARRGGBB (B,G,R,A in memory); the image is R8G8B8A8 */
+    size_t n = (size_t)c->osdW * c->osdH;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t v = px[i];
+        px[i] = (v & 0xFF00FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16);
+    }
+    snprintf(c->osdL1, sizeof c->osdL1, "%s", l1 ? l1 : "");
+    snprintf(c->osdL2, sizeof c->osdL2, "%s", l2 ? l2 : "");
+    c->osdAccent = accent;
+
+    /*
+     * One-shot upload. Only a keystroke gets here, so a device-wide wait is far
+     * cheaper than another set of fences -- and it guarantees the previous message
+     * is not still being sampled while the staging buffer is rewritten.
+     */
+    vkDeviceWaitIdle(c->dev);
+    VkCommandBufferAllocateInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ci.commandPool = c->cmdPool;
+    ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ci.commandBufferCount = 1;
+    VkCommandBuffer ocb = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(c->dev, &ci, &ocb) != VK_SUCCESS) return;
+    VkCommandBufferBeginInfo obi;
+    memset(&obi, 0, sizeof(obi));
+    obi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    obi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(ocb, &obi);
+
+    VkImageMemoryBarrier ob;
+    memset(&ob, 0, sizeof(ob));
+    ob.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    ob.oldLayout = c->osdLayout ? c->osdLayout : VK_IMAGE_LAYOUT_UNDEFINED;
+    ob.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ob.srcQueueFamilyIndex = ob.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ob.image = c->osdImg;
+    ob.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ob.subresourceRange.levelCount = 1;
+    ob.subresourceRange.layerCount = 1;
+    ob.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    ob.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(ocb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ob);
+
+    VkBufferImageCopy bic;
+    memset(&bic, 0, sizeof(bic));
+    bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    bic.imageSubresource.layerCount = 1;
+    bic.imageExtent.width = c->osdW;
+    bic.imageExtent.height = c->osdH;
+    bic.imageExtent.depth = 1;
+    vkCmdCopyBufferToImage(ocb, c->osdStg, c->osdImg,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+
+    ob.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ob.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ob.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ob.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(ocb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ob);
+    vkEndCommandBuffer(ocb);
+
+    VkSubmitInfo osi;
+    memset(&osi, 0, sizeof(osi));
+    osi.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    osi.commandBufferCount = 1;
+    osi.pCommandBuffers = &ocb;
+    if (vkQueueSubmit(c->queue, 1, &osi, VK_NULL_HANDLE) == VK_SUCCESS) vkDeviceWaitIdle(c->dev);
+    vkFreeCommandBuffers(c->dev, c->cmdPool, 1, &ocb);
+    c->osdLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    c->osdInit = 1;   /* upload owns the layout; the in-pass claim must stay inert */
+}
+
+/*
+ * Where the pill sits, in SOURCE texels (the tv pass works in source space).
+ * Returns 0 width when there is nothing to show, which is how the shader knows.
+ */
+static void osd_rect(wubu_vk *c, float *out) {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    if (c->osdUntil <= 0.0) return;
+    if (qpc_dbl() > c->osdUntil) { c->osdUntil = 0.0; return; }
+    float w = (float)c->srcW * 0.34f;
+    if (w < 300.0f) w = 300.0f;
+    float h = w * (float)c->osdH / (float)c->osdW;
+    out[0] = 24.0f;
+    out[1] = 24.0f;
+    out[2] = w;
+    out[3] = h;
+}
+
+/* first use: the image was created PREINITIALIZED, so claim it for sampling once */
+static void osd_layout_once(wubu_vk *c, VkCommandBuffer cb) {
+    if (c->osdInit || !c->osdImg) return;
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = c->osdImg;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    c->osdInit = 1;
+}
 
 static void seterr(wubu_vk *c, const char *what, int code) {
     if (!c) return;
@@ -133,6 +322,32 @@ static VkShaderModule mkshader(wubu_vk *c, const uint32_t *code, size_t bytes) {
     if (r != VK_SUCCESS) seterr(c, "vkCreateShaderModule", r);
     return m;
 }
+
+
+/*
+ * FIXED-RATIO FRAME GENERATION.
+ *
+ * 100 Hz panel, 60 Hz source: the source delivers a frame every 16.68 ms while the
+ * panel wants one every 10.00 ms. Presenting each source frame once means it is
+ * held for 1.667 refreshes -- the 2,2,1 cadence that reads as judder -- and with
+ * IMMEDIATE it also lands mid-scan, which is the tearing. Neither is a bug in the
+ * present call; the output simply has fewer frames than the display has slots.
+ *
+ * So generate the missing ones: for every slot between two REAL frames, show
+ * mix(prevReal, cur, alpha) with alpha walking 1/n .. 1.0, and present with FIFO
+ * so each frame occupies exactly one refresh and lands on a scan boundary.
+ *
+ * COST, stated plainly because it is unavoidable: interpolation cannot show a
+ * frame before it exists, so the output runs one source interval behind (16.7 ms),
+ * plus up to one refresh of FIFO queueing (10 ms). That is the trade every frame
+ * generator makes -- FSR3, DLSS3 and LSFG inclusive.
+ *
+ * The slot count comes from an accumulator over real arrival times, not from a
+ * nominal 60/100, so a 59.3 Hz console stream on a 99.982 Hz panel still lands an
+ * average of exactly one frame per refresh instead of drifting into beats.
+ */
+static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
+                     double srcTimeMs);
 
 static int make_image(wubu_vk *c, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags use,
                       VkImage *img, VkDeviceMemory *mem, VkImageView *view, VkImageAspectFlags asp) {
@@ -191,10 +406,33 @@ static int make_swapchain(wubu_vk *c, int w, int h) {
     vkGetPhysicalDeviceSurfacePresentModesKHR(c->phys, c->surface, &n, NULL);
     VkPresentModeKHR *pm = (VkPresentModeKHR *)calloc(n ? n : 1, sizeof(*pm));
     vkGetPhysicalDeviceSurfacePresentModesKHR(c->phys, c->surface, &n, pm);
-    c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-    if (c->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)
+    if (c->wantMode == VK_PRESENT_MODE_FIFO_KHR) {
+        /*
+         * Frame generation wants a vblank-locked present, but NOT FIFO's blocking.
+         *
+         * FIFO makes each present wait for a vblank, and 100/60 = 1.667 means two
+         * presents in some source intervals: 2 x 10 ms of waiting per 16.7 ms of
+         * budget. Measured that way: 48.5 fps and 28-39 ms latency -- the vsync waits
+         * alone ate the frame.
+         *
+         * MAILBOX presents at the vblank too, so the swap still lands on a scan
+         * boundary (no tear), but a present never blocks: if the queue is full the
+         * newest image replaces the one waiting. Producing exactly one image per
+         * refresh means nothing is ever replaced, so this is tear-free AND free of
+         * the stall that FIFO imposes.
+         */
+        c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
         for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        if (c->presentMode != VK_PRESENT_MODE_MAILBOX_KHR) {
+            c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
+            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_FIFO_KHR) c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        }
+    } else {
+        c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if (c->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)
+            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+    }
     free(pm);
 
     uint32_t want = caps.minImageCount + 1;
@@ -273,6 +511,29 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
     if (!c) return NULL;
     c->srcW = srcW; c->srcH = srcH; c->fitMode = fitMode;
     c->srcBytes = (VkDeviceSize)srcW * srcH * 2;
+    /*
+     * Frame generation has to be chosen BEFORE the swapchain exists.
+     *
+     * The present mode is baked into a swapchain, and on this box a second
+     * swapchain for the same HWND is refused with VK_ERROR_NATIVE_WINDOW_IN_USE_KHR
+     * even after vkDeviceWaitIdle + vkDestroySwapchainKHR -- the window is still
+     * owned by the DXGI swapchain the capture path keeps. So: read the intent from
+     * the environment here, and never rebuild.
+     */
+    {
+        const char *gz = getenv("WUBU_GEN_HZ");
+        if (gz) {
+            double hz = atof(gz);
+            if (hz > 1.0) {
+                c->genOn = 1;
+                c->outHz = hz;
+                /* WUBU_GEN_IMMEDIATE=1 is a probe: it isolates "does FIFO itself get
+                   refused by this HWND" from "does frame generation work at all". */
+                c->wantMode = getenv("WUBU_GEN_IMMEDIATE") ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                                          : VK_PRESENT_MODE_FIFO_KHR;
+            }
+        }
+    }
     VkResult r;
 
     VkApplicationInfo ai;
@@ -404,8 +665,11 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         if (r != VK_SUCCESS) { seterr(c, "vkCreateRenderPass", r); goto fail; }
     }
 
-    if (make_swapchain(c, srcW, srcH)) goto fail;
+    fprintf(stderr, "vk:pre-swapchain\n");
+    if (make_swapchain(c, srcW, srcH)) { fprintf(stderr, "vk: swapchain create failed: %s\n", c->errmsg); goto fail; }
+    fprintf(stderr, "vk:post-swapchain %ux%u %u img mode=%d\n", c->extent.width, c->extent.height, c->nImages, (int)c->presentMode);
 
+    fprintf(stderr, "vk:pre-samplers\n");
     /* samplers */
     {
         VkSamplerCreateInfo si;
@@ -422,6 +686,7 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         if (r != VK_SUCCESS) { seterr(c, "vkCreateSampler(linear)", r); goto fail; }
     }
 
+    fprintf(stderr, "vk:pre-images\n");
     /* source-sized images: packed YUY2 and decoded RGBA */
     if (make_image(c, (uint32_t)(srcW / 2), (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -433,7 +698,19 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
     if (make_image(c, (uint32_t)srcW, (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                    &c->prevImg, &c->prevMem, &c->prevView, VK_IMAGE_ASPECT_COLOR_BIT)) goto fail;
+    /* demo chain output (compute writes, blit reads) */
+    if (make_image(c, (uint32_t)srcW, (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   &c->demoImg, &c->demoMem, &c->demoView, VK_IMAGE_ASPECT_COLOR_BIT)) goto fail;
+    /* the last real frame, and the new frame held for its duplicate tick */
+    if (make_image(c, (uint32_t)srcW, (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   &c->prevRealImg, &c->prevRealMem, &c->prevRealView, VK_IMAGE_ASPECT_COLOR_BIT)) goto fail;
+    if (make_image(c, (uint32_t)srcW, (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   &c->pendingImg, &c->pendingMem, &c->pendingView, VK_IMAGE_ASPECT_COLOR_BIT)) goto fail;
 
+    fprintf(stderr, "vk:pre-staging\n");
     /* staging ring: one tight YUY2 frame, host visible + coherent */
     {
         VkBufferCreateInfo bi;
@@ -459,6 +736,81 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         vkBindBufferMemory(c->dev, c->staging, c->stagingMem, 0);
         r = vkMapMemory(c->dev, c->stagingMem, 0, VK_WHOLE_SIZE, 0, &c->stagingPtr);
         if (r != VK_SUCCESS) { seterr(c, "vkMapMemory(staging)", r); goto fail; }
+    }
+
+    /*
+     * OSD IMAGE. Host-visible RGBA that the TV compute pass composites into its
+     * output, so the display needs no second pipeline, no blend state and no font
+     * shader -- see wubu_osd.c for why it is rasterised on the CPU.
+     */
+    {
+        c->osdW = 512; c->osdH = 96;
+        VkImageCreateInfo ic;
+        memset(&ic, 0, sizeof(ic));
+        ic.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ic.imageType = VK_IMAGE_TYPE_2D;
+        ic.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ic.extent.width = c->osdW; ic.extent.height = c->osdH; ic.extent.depth = 1;
+        ic.mipLevels = 1; ic.arrayLayers = 1;
+        ic.samples = VK_SAMPLE_COUNT_1_BIT;
+        /*
+         * OPTIMAL, not LINEAR. NVIDIA's Vulkan guidance is blunt -- "Always use
+         * VK_IMAGE_TILING_OPTIMAL ... VK_IMAGE_TILING_LINEAR is not optimal" -- and
+         * sampling a linear image here measured 16.7 fps with the OSD present. The
+         * pixels go through a staging buffer and vkCmdCopyBufferToImage instead, once
+         * per message, which is nothing.
+         */
+        ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ic.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ic.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        r = vkCreateImage(c->dev, &ic, NULL, &c->osdImg);
+        if (r != VK_SUCCESS) { seterr(c, "vkCreateImage(osd)", r); goto fail; }
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(c->dev, c->osdImg, &mr);
+        uint32_t mt = find_mem(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) mt = find_mem(c, mr.memoryTypeBits, 0);
+        if (mt == UINT32_MAX) { seterr(c, "no memory for osd image", 0); goto fail; }
+        VkMemoryAllocateInfo ma;
+        memset(&ma, 0, sizeof(ma));
+        ma.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ma.allocationSize = mr.size; ma.memoryTypeIndex = mt;
+        r = vkAllocateMemory(c->dev, &ma, NULL, &c->osdMem);
+        if (r != VK_SUCCESS) { seterr(c, "vkAllocateMemory(osd)", r); goto fail; }
+        vkBindImageMemory(c->dev, c->osdImg, c->osdMem, 0);
+
+        /* staging buffer: the CPU writes this, a one-shot copy fills the image */
+        VkBufferCreateInfo bc;
+        memset(&bc, 0, sizeof(bc));
+        bc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bc.size = (VkDeviceSize)c->osdW * c->osdH * 4;
+        bc.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        r = vkCreateBuffer(c->dev, &bc, NULL, &c->osdStg);
+        if (r != VK_SUCCESS) { seterr(c, "vkCreateBuffer(osd staging)", r); goto fail; }
+        vkGetBufferMemoryRequirements(c->dev, c->osdStg, &mr);
+        mt = find_mem(c, mr.memoryTypeBits,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mt == UINT32_MAX) { seterr(c, "no host coherent memory for osd staging", 0); goto fail; }
+        ma.allocationSize = mr.size; ma.memoryTypeIndex = mt;
+        r = vkAllocateMemory(c->dev, &ma, NULL, &c->osdStgMem);
+        if (r != VK_SUCCESS) { seterr(c, "vkAllocateMemory(osd staging)", r); goto fail; }
+        vkBindBufferMemory(c->dev, c->osdStg, c->osdStgMem, 0);
+        r = vkMapMemory(c->dev, c->osdStgMem, 0, VK_WHOLE_SIZE, 0, &c->osdPtr);
+        if (r != VK_SUCCESS) { seterr(c, "vkMapMemory(osd staging)", r); goto fail; }
+        memset(c->osdPtr, 0, (size_t)c->osdW * c->osdH * 4);
+
+        VkImageViewCreateInfo vi;
+        memset(&vi, 0, sizeof(vi));
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = c->osdImg;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        vi.subresourceRange.levelCount = 1;
+        vi.subresourceRange.layerCount = 1;
+        r = vkCreateImageView(c->dev, &vi, NULL, &c->osdView);
+        if (r != VK_SUCCESS) { seterr(c, "vkCreateImageView(osd)", r); goto fail; }
     }
 
     /* stats: 16 B, written by the diff compute, copied to host memory once a frame */
@@ -498,6 +850,29 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         }
     }
 
+    /*
+     * NEUTRAL BY DEFAULT. These used to be set to 0.6 / 1.15 here unconditionally,
+     * which meant the "store TV" look was permanently on and F1 had nothing left
+     * to change -- pressing it looked like a dead key. The demo values live in
+     * wubu_vk_set_demo; off = a clean picture (sharpen 0, saturation 1.0).
+     */
+    c->tvSharpen = 0.0f;
+    c->tvSat     = 1.0f;
+    /*
+     * maxBlockDiff is in 0..255 (16x16 block mean difference), NOT 0..1 -- a gate of
+     * 0.06 was therefore always false and interpolated nothing, which is why the
+     * first motion-gated build reported interp 0%. Static UI sits near 1; a moving
+     * camera sits in the tens.
+     */
+    c->motionGate = 6.0;
+    {
+        const char *m = getenv("WUBU_MCFI");
+        if (m && *m == '0') c->mcfiOff = 1;
+    }
+    {
+        const char *g = getenv("WUBU_MOTION_GATE");
+        if (g && *g) { double v = atof(g); if (v >= 0.0 && v <= 255.0) c->motionGate = v; }
+    }
     c->cad = wubu_cad_create(2.0);
     if (!c->cad) { seterr(c, "wubu_cad_create", 0); goto fail; }
 
@@ -533,8 +908,23 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         li.bindingCount = 3;
         r = vkCreateDescriptorSetLayout(c->dev, &li, NULL, &c->setLayoutD);
         if (r != VK_SUCCESS) { seterr(c, "vkCreateDescriptorSetLayout(diff)", r); goto fail; }
+
+        /* TV demo: two frame samplers and the output storage image */
+        memset(b, 0, sizeof(b));
+        b[0].binding = 0; b[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[0].descriptorCount = 1; b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        b[1].binding = 1; b[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[1].descriptorCount = 1; b[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        b[2].binding = 2; b[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        b[2].descriptorCount = 1; b[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        b[3].binding = 3; b[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[3].descriptorCount = 1; b[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        li.bindingCount = 4;
+        r = vkCreateDescriptorSetLayout(c->dev, &li, NULL, &c->setLayoutT);
+        if (r != VK_SUCCESS) { seterr(c, "vkCreateDescriptorSetLayout(tv)", r); goto fail; }
     }
 
+    fprintf(stderr, "vk:pre-pipelines\n");
     /* pipelines */
     {
         VkShaderModule sDec = mkshader(c, decode_spv, sizeof(decode_spv));
@@ -577,6 +967,49 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
             r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &dp, NULL, &c->diffPipe);
             if (r != VK_SUCCESS) { seterr(c, "vkCreateComputePipelines(diff)", r); goto fail; }
             vkDestroyShaderModule(c->dev, sDiff, NULL);
+        }
+
+        {
+            VkShaderModule sTv = mkshader(c, tv_spv, sizeof(tv_spv));
+            if (!sTv) goto fail;
+            VkPushConstantRange pcrT;
+            memset(&pcrT, 0, sizeof(pcrT));
+            pcrT.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            pcrT.size = 32;   /* params + osd rect */
+            VkPipelineLayoutCreateInfo tl; memset(&tl, 0, sizeof(tl));
+            tl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            tl.setLayoutCount = 1; tl.pSetLayouts = &c->setLayoutT;
+            tl.pushConstantRangeCount = 1; tl.pPushConstantRanges = &pcrT;
+            r = vkCreatePipelineLayout(c->dev, &tl, NULL, &c->tvLayout);
+            if (r != VK_SUCCESS) { seterr(c, "vkCreatePipelineLayout(tv)", r); goto fail; }
+            VkComputePipelineCreateInfo tp; memset(&tp, 0, sizeof(tp));
+            tp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            tp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            tp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            tp.stage.module = sTv; tp.stage.pName = "main";
+            tp.layout = c->tvLayout;
+            r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &tp, NULL, &c->tvPipe);
+            if (r != VK_SUCCESS) { seterr(c, "vkCreateComputePipelines(tv)", r); goto fail; }
+            vkDestroyShaderModule(c->dev, sTv, NULL);
+        }
+
+        /* Motion-compensated interpolator. Same descriptor layout and push-constant
+           range as the tv pass, so only the module and the output image differ. */
+        {
+            VkShaderModule sM = mkshader(c, mcfi_spv, sizeof(mcfi_spv));
+            if (sM) {
+                VkComputePipelineCreateInfo mp;
+                memset(&mp, 0, sizeof(mp));
+                mp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                mp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                mp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                mp.stage.module = sM; mp.stage.pName = "main";
+                mp.layout = c->tvLayout;
+                r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &mp, NULL, &c->mcfiPipe);
+                if (r != VK_SUCCESS) { c->mcfiPipe = VK_NULL_HANDLE;
+                    fprintf(stderr, "vk: mcfi pipeline unavailable (%d); blending disabled\n", (int)r); }
+                vkDestroyShaderModule(c->dev, sM, NULL);
+            }
         }
 
         VkPushConstantRange pcr;
@@ -660,17 +1093,18 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         vkDestroyShaderModule(c->dev, sFrag, NULL);
     }
 
+    fprintf(stderr, "vk:pre-descriptors\n");
     /* descriptor pool + sets */
     {
         VkDescriptorPoolSize ps[3];
         memset(ps, 0, sizeof(ps));
-        ps[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ps[0].descriptorCount = 8;
-        ps[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; ps[1].descriptorCount = 2;
+        ps[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ps[0].descriptorCount = 20;
+        ps[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; ps[1].descriptorCount = 6;
         ps[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ps[2].descriptorCount = 2;
         VkDescriptorPoolCreateInfo pi;
         memset(&pi, 0, sizeof(pi));
         pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        pi.maxSets = 6;
+        pi.maxSets = 12;
         pi.poolSizeCount = 3;
         pi.pPoolSizes = ps;
         r = vkCreateDescriptorPool(c->dev, &pi, NULL, &c->descPool);
@@ -740,8 +1174,116 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         wd[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         wd[2].pBufferInfo = &bi2;
         vkUpdateDescriptorSets(c->dev, 3, wd, 0, NULL);
+
+        /* TV demo sets: (rgba, prevReal) for the blend tick, (pending, pending) for
+           the held frame, and a second blit set that reads the demo output. */
+        ai2.pSetLayouts = &c->setLayoutT;
+        r = vkAllocateDescriptorSets(c->dev, &ai2, &c->descT1);
+        if (r != VK_SUCCESS) { seterr(c, "vkAllocateDescriptorSets(tv1)", r); goto fail; }
+        r = vkAllocateDescriptorSets(c->dev, &ai2, &c->descT2);
+        if (r != VK_SUCCESS) { seterr(c, "vkAllocateDescriptorSets(tv2)", r); goto fail; }
+
+        /* interpolator set: inputs are the two REAL frames, output is pending, which
+           the tv pass then reads (descT2) to apply sharpen/colour/OSD on top. */
+        if (c->mcfiPipe && c->pendingView) {
+            ai2.pSetLayouts = &c->setLayoutT;
+            r = vkAllocateDescriptorSets(c->dev, &ai2, &c->descM);
+            if (r == VK_SUCCESS) {
+                VkDescriptorImageInfo mi[3];
+                memset(mi, 0, sizeof(mi));
+                mi[0].sampler = c->sampLinear; mi[0].imageView = c->prevRealView;
+                mi[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                mi[1].sampler = c->sampLinear; mi[1].imageView = c->rgbaView;
+                mi[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                mi[2].imageView = c->pendingView;
+                mi[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                VkWriteDescriptorSet mw[4];
+                memset(mw, 0, sizeof(mw));
+                for (int k = 0; k < 3; k++) {
+                    mw[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    mw[k].dstSet = c->descM; mw[k].dstBinding = (uint32_t)k;
+                    mw[k].descriptorCount = 1;
+                    mw[k].descriptorType = (k < 2) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                   : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                    mw[k].pImageInfo = &mi[k];
+                }
+                VkDescriptorImageInfo moi;
+                memset(&moi, 0, sizeof(moi));
+                moi.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                moi.imageView = c->osdView;
+                moi.sampler = c->sampLinear;
+                mw[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                mw[3].dstSet = c->descM; mw[3].dstBinding = 3; mw[3].descriptorCount = 1;
+                mw[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                mw[3].pImageInfo = &moi;
+                vkUpdateDescriptorSets(c->dev, 4, mw, 0, NULL);
+            } else {
+                c->descM = VK_NULL_HANDLE;
+            }
+        }
+
+        ai2.pSetLayouts = &c->setLayoutG;
+        r = vkAllocateDescriptorSets(c->dev, &ai2, &c->descG2);
+        if (r != VK_SUCCESS) { seterr(c, "vkAllocateDescriptorSets(blit-demo)", r); goto fail; }
+
+        VkDescriptorImageInfo ti[3];
+        memset(ti, 0, sizeof(ti));
+        ti[0].sampler = c->sampLinear; ti[0].imageView = c->rgbaView;
+        ti[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ti[1].sampler = c->sampLinear; ti[1].imageView = c->prevRealView;
+        ti[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ti[2].imageView = c->demoView;
+        ti[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+        VkWriteDescriptorSet wt[3];
+        memset(wt, 0, sizeof(wt));
+        for (int k = 0; k < 3; k++) {
+            wt[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wt[k].dstSet = c->descT1; wt[k].dstBinding = (uint32_t)k; wt[k].descriptorCount = 1;
+            wt[k].descriptorType = (k < 2) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                           : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            wt[k].pImageInfo = &ti[k];
+        }
+        vkUpdateDescriptorSets(c->dev, 3, wt, 0, NULL);
+
+        /* second set: pending frame as both inputs */
+        ti[0].imageView = c->pendingView;
+        ti[1].imageView = c->pendingView;
+        for (int k = 0; k < 3; k++) { wt[k].dstSet = c->descT2; wt[k].pImageInfo = &ti[k]; }
+        {
+            /* OSD sampler on binding 3 for both tv sets */
+            VkDescriptorImageInfo oi;
+            memset(&oi, 0, sizeof(oi));
+            oi.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            oi.imageView = c->osdView;
+            oi.sampler = c->sampLinear;
+            VkWriteDescriptorSet w3[2];
+            memset(w3, 0, sizeof(w3));
+            w3[0].sType = w3[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w3[0].dstSet = c->descT1; w3[0].dstBinding = 3;
+            w3[1].dstSet = c->descT2; w3[1].dstBinding = 3;
+            w3[0].descriptorCount = w3[1].descriptorCount = 1;
+            w3[0].descriptorType = w3[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w3[0].pImageInfo = w3[1].pImageInfo = &oi;
+            vkUpdateDescriptorSets(c->dev, 2, w3, 0, NULL);
+        }
+        vkUpdateDescriptorSets(c->dev, 3, wt, 0, NULL);
+
+        VkDescriptorImageInfo gi;
+        memset(&gi, 0, sizeof(gi));
+        gi.sampler = c->sampLinear;
+        gi.imageView = c->demoView;
+        gi.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet wg;
+        memset(&wg, 0, sizeof(wg));
+        wg.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wg.dstSet = c->descG2; wg.dstBinding = 0; wg.descriptorCount = 1;
+        wg.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wg.pImageInfo = &gi;
+        vkUpdateDescriptorSets(c->dev, 1, &wg, 0, NULL);
     }
 
+    fprintf(stderr, "vk:pre-cmdbufs\n");
     /* command pool, buffers, sync */
     {
         VkCommandPoolCreateInfo ci;
@@ -759,6 +1301,7 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cba.commandBufferCount = MAX_FRAMES_IN_FLIGHT;
         r = vkAllocateCommandBuffers(c->dev, &cba, c->cmd);
+        if (r == VK_SUCCESS) r = vkAllocateCommandBuffers(c->dev, &cba, c->cmdGen);
         if (r != VK_SUCCESS) { seterr(c, "vkAllocateCommandBuffers", r); goto fail; }
 
         VkSemaphoreCreateInfo smi;
@@ -777,13 +1320,18 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         }
     }
 
+    fprintf(stderr, "vk: create done %s\n", c->presentMode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "IMMEDIATE");
     {
         VkPhysicalDeviceProperties pp;
         vkGetPhysicalDeviceProperties(c->phys, &pp);
         const char *pmname = (c->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR) ? "IMMEDIATE"
                            : (c->presentMode == VK_PRESENT_MODE_MAILBOX_KHR) ? "MAILBOX" : "FIFO";
-        snprintf(c->note, sizeof(c->note), "vk %s %s %ux%u %u img",
-                 pp.deviceName, pmname, c->extent.width, c->extent.height, c->nImages);
+        if (c->genOn)
+            snprintf(c->note, sizeof(c->note), "vk %s %s %ux%u %u img gen %.3fHz",
+                     pp.deviceName, pmname, c->extent.width, c->extent.height, c->nImages, c->outHz);
+        else
+            snprintf(c->note, sizeof(c->note), "vk %s %s %ux%u %u img",
+                     pp.deviceName, pmname, c->extent.width, c->extent.height, c->nImages);
     }
     return c;
 
@@ -815,6 +1363,18 @@ void wubu_vk_destroy(wubu_vk *c) {
         if (c->prevView) vkDestroyImageView(c->dev, c->prevView, NULL);
         if (c->prevImg) vkDestroyImage(c->dev, c->prevImg, NULL);
         if (c->prevMem) vkFreeMemory(c->dev, c->prevMem, NULL);
+        if (c->mcfiPipe) vkDestroyPipeline(c->dev, c->mcfiPipe, NULL);
+        if (c->tvPipe) vkDestroyPipeline(c->dev, c->tvPipe, NULL);
+        if (c->tvLayout) vkDestroyPipelineLayout(c->dev, c->tvLayout, NULL);
+        if (c->setLayoutT) vkDestroyDescriptorSetLayout(c->dev, c->setLayoutT, NULL);
+        for (int k = 0; k < 3; k++) {
+            VkImage *im = (k == 0) ? &c->demoImg : (k == 1) ? &c->prevRealImg : &c->pendingImg;
+            VkDeviceMemory *mm = (k == 0) ? &c->demoMem : (k == 1) ? &c->prevRealMem : &c->pendingMem;
+            VkImageView *vw = (k == 0) ? &c->demoView : (k == 1) ? &c->prevRealView : &c->pendingView;
+            if (*vw) vkDestroyImageView(c->dev, *vw, NULL);
+            if (*im) vkDestroyImage(c->dev, *im, NULL);
+            if (*mm) vkFreeMemory(c->dev, *mm, NULL);
+        }
         if (c->diffPipe) vkDestroyPipeline(c->dev, c->diffPipe, NULL);
         if (c->diffLayout) vkDestroyPipelineLayout(c->dev, c->diffLayout, NULL);
         if (c->setLayoutD) vkDestroyDescriptorSetLayout(c->dev, c->setLayoutD, NULL);
@@ -860,8 +1420,11 @@ int wubu_vk_resize(wubu_vk *c, int width, int height) {
     return rc;
 }
 
-int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs) {
+int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
+                   double srcTimeMs) {
     if (!c) return 1;
+    if (!c->swap) return 2;
+    if (c->genOn && c->outHz > 1.0) return frame_gen(c, yuy2, pitch, fitMode, outPresentMs, srcTimeMs);
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
 
@@ -1045,6 +1608,187 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
     }
 
+    /*
+     * F1 TV DEMO CHAIN.
+     *
+     * The cadence decides whether interpolation is honest: with period >= 2 the
+     * content is genuinely slower than the output (A A B B), so on the tick a new
+     * frame arrives we show mid(prevReal, new) and hold the new frame; on its
+     * duplicate tick we show that held frame. Two identical 60 fps frames are
+     * never blended, because that is not interpolation, it is a smear.
+     *
+     * The sharpen/colour half runs whenever the mode is on -- that is the part
+     * that makes the picture "pop" and it costs the same either way.
+     */
+    c->demoBlend = 0;
+    c->demoUsePending = 0;
+    int tvCopyPending = 0, tvCopyPrev = 0;
+    if (c->demoOn || c->osdUntil > 0.0) {
+        /*
+         * WUBU_FORCE_BLEND=1 drives the interpolation on 60 fps content on purpose,
+         * alternating the two branches (blend tick / held-frame tick). The result is
+         * supposed to look like a smear -- two genuinely different frames averaged --
+         * because that is what proves the path runs and writes every pixel. It is a
+         * test switch, not a mode.
+         */
+        int forced = getenv("WUBU_FORCE_BLEND") != NULL;
+        int steady = forced || ((c->frameNo >= MAX_FRAMES_IN_FLIGHT) && (c->content.period >= 2));
+        if (steady) {
+            if (forced) {
+                if ((c->frameNo & 1) == 0)      c->demoBlend = 1;
+                else if (c->pendingValid)       c->demoUsePending = 1;
+            } else if (c->content.isNew)        c->demoBlend = 1;
+            else if (c->pendingValid)           c->demoUsePending = 1;
+        }
+
+        VkImageMemoryBarrier db;
+        memset(&db, 0, sizeof(db));
+        db.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        db.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        db.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        db.srcQueueFamilyIndex = db.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        db.image = c->demoImg;
+        db.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        db.subresourceRange.levelCount = 1;
+        db.subresourceRange.layerCount = 1;
+        db.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &db);
+
+        float pc2[8];
+        pc2[0] = 0.5f; pc2[1] = c->tvSharpen; pc2[2] = c->tvSat; pc2[3] = c->demoBlend ? 1.0f : 0.0f;
+        osd_rect(c, &pc2[4]);
+        VkDescriptorSet tset = c->demoUsePending ? c->descT2 : c->descT1;
+        osd_layout_once(c, cb);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->tvPipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->tvLayout, 0, 1, &tset, 0, NULL);
+        vkCmdPushConstants(cb, c->tvLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pc2);
+        vkCmdDispatch(cb, (uint32_t)((c->srcW + 7) / 8), (uint32_t)((c->srcH + 7) / 8), 1);
+
+        /* demo output -> sampleable by the blit */
+        VkImageMemoryBarrier eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        eb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        eb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        eb.srcQueueFamilyIndex = eb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        eb.image = c->demoImg;
+        eb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        eb.subresourceRange.levelCount = 1;
+        eb.subresourceRange.layerCount = 1;
+        eb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        eb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &eb);
+
+        /* hold the new frame, or promote the held frame to prevReal */
+        if (c->demoBlend)      tvCopyPending = 1;
+        else if (c->demoUsePending) tvCopyPrev = 1;
+
+        if (tvCopyPending) {
+            VkImageMemoryBarrier cb2[2];
+            memset(cb2, 0, sizeof(cb2));
+            cb2[0].sType = cb2[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            cb2[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            cb2[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            cb2[0].srcQueueFamilyIndex = cb2[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            cb2[0].image = c->rgbaImg;
+            cb2[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            cb2[0].subresourceRange.levelCount = 1;
+            cb2[0].subresourceRange.layerCount = 1;
+            cb2[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            cb2[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            cb2[1] = cb2[0];
+            cb2[1].image = c->pendingImg;
+            cb2[1].oldLayout = c->pendingValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                               : VK_IMAGE_LAYOUT_UNDEFINED;
+            cb2[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            cb2[1].srcAccessMask = 0;
+            cb2[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, cb2);
+            VkImageCopy ic2;
+            memset(&ic2, 0, sizeof(ic2));
+            ic2.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            ic2.srcSubresource.layerCount = 1;
+            ic2.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            ic2.dstSubresource.layerCount = 1;
+            ic2.extent.width = (uint32_t)c->srcW;
+            ic2.extent.height = (uint32_t)c->srcH;
+            ic2.extent.depth = 1;
+            vkCmdCopyImage(cb, c->rgbaImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           c->pendingImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic2);
+            VkImageMemoryBarrier back2;
+            memset(&back2, 0, sizeof(back2));
+            back2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            back2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            back2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            back2.srcQueueFamilyIndex = back2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            back2.image = c->pendingImg;
+            back2.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            back2.subresourceRange.levelCount = 1;
+            back2.subresourceRange.layerCount = 1;
+            back2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            back2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &back2);
+            c->pendingValid = 1;
+        }
+        if (tvCopyPrev) {
+            VkImageMemoryBarrier pr[2];
+            memset(pr, 0, sizeof(pr));
+            pr[0].sType = pr[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            pr[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            pr[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            pr[0].srcQueueFamilyIndex = pr[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            pr[0].image = c->pendingImg;
+            pr[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            pr[0].subresourceRange.levelCount = 1;
+            pr[0].subresourceRange.layerCount = 1;
+            pr[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            pr[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            pr[1] = pr[0];
+            pr[1].image = c->prevRealImg;
+            pr[1].oldLayout = c->prevRealValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                               : VK_IMAGE_LAYOUT_UNDEFINED;
+            pr[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            pr[1].srcAccessMask = 0;
+            pr[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pr);
+            VkImageCopy ic3;
+            memset(&ic3, 0, sizeof(ic3));
+            ic3.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            ic3.srcSubresource.layerCount = 1;
+            ic3.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            ic3.dstSubresource.layerCount = 1;
+            ic3.extent.width = (uint32_t)c->srcW;
+            ic3.extent.height = (uint32_t)c->srcH;
+            ic3.extent.depth = 1;
+            vkCmdCopyImage(cb, c->pendingImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           c->prevRealImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic3);
+            VkImageMemoryBarrier back3[2];
+            memset(back3, 0, sizeof(back3));
+            back3[0].sType = back3[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            back3[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            back3[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            back3[0].srcQueueFamilyIndex = back3[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            back3[0].image = c->pendingImg;
+            back3[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            back3[0].subresourceRange.levelCount = 1;
+            back3[0].subresourceRange.layerCount = 1;
+            back3[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            back3[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            back3[1] = back3[0];
+            back3[1].image = c->prevRealImg;
+            back3[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            back3[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, back3);
+            c->prevRealValid = 1;
+        }
+    }
+
     /* letterbox maths: NDC scale/offset of the video quad */
     float bw = (float)c->extent.width, bh = (float)c->extent.height;
     float sw = 1.0f, sh = 1.0f, ox = 0.0f, oy = 0.0f;
@@ -1079,7 +1823,8 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &scissor);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->gfxPipe);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->gfxLayout, 0, 1, &c->descG, 0, NULL);
+    VkDescriptorSet blitSet = c->demoOn ? c->descG2 : c->descG;
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->gfxLayout, 0, 1, &blitSet, 0, NULL);
     vkCmdPushConstants(cb, c->gfxLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, pc);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRenderPass(cb);
@@ -1194,6 +1939,762 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     if (r != VK_SUCCESS) { seterr(c, "vkQueuePresentKHR", (int)r); return 2; }
     return 0;
 }
+
+
+static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
+                     double srcTimeMs) {
+    LARGE_INTEGER freq, qn;
+    QueryPerformanceFrequency(&freq);
+    VkResult r;
+    double presMs = 0.0;
+    static int dbg = 0;
+    /* first few frames AND every 30th after that: the stall only develops later, and
+       tracing only the start hid it. */
+    int trace = (dbg < 4) || ((c->frameNo % 30) == 0);
+    if (dbg < 4) dbg++;
+    if (trace) fprintf(stderr, "gen[%d]: enter frame=%u dt=%.1fms\n", dbg, c->frameNo,
+                       (c->genLastT > 0.0) ? (qpc_dbl() - c->genLastT) * 1000.0 : 0.0);
+
+    /*
+     * NO WAIT HERE. The previous call already waited for and reset this fence as its
+     * last act, and nothing signals it between calls -- so waiting again blocks until
+     * the 100 ms timeout fires, every single frame. Measured: that alone pinned the
+     * whole app at 8.7 fps with every stage inside the module reporting <2 ms, which
+     * is exactly why it looked like a capture stall. Reset only (harmless if already
+     * unsignalled) and let the submit below signal it.
+     */
+    vkResetFences(c->dev, 1, &c->fence[c->frame]);
+
+    /* cadence readback, same slot-guaranteed rule as the normal path */
+    if (c->frameNo >= MAX_FRAMES_IN_FLIGHT) {
+        const uint32_t *st = (const uint32_t *)c->statsStgPtr[c->frame];
+        int bw = (c->srcW + 15) / 16, bh = (c->srcH + 15) / 16, nblocks = bw * bh;
+        double maxd = (double)st[0] / 256.0;
+        double meand = nblocks ? ((double)st[1] / 256.0) / (double)nblocks : 0.0;
+        QueryPerformanceCounter(&qn);
+        wubu_cad_result cr;
+        wubu_cad_frame(c->cad, maxd, meand, (double)qn.QuadPart / (double)freq.QuadPart, &cr);
+        c->content.isNew         = cr.isNew;
+        c->content.period        = cr.period;
+        c->content.held          = cr.held;
+        c->content.contentHz     = cr.contentHz;
+        c->content.line          = cr.line;
+        c->content.maxBlockDiff  = maxd;
+        c->content.meanBlockDiff = meand;
+    }
+
+    if (!pitch || pitch == c->srcW * 2) {
+        memcpy(c->stagingPtr, yuy2, (size_t)c->srcBytes);
+    } else {
+        for (int y = 0; y < c->srcH; y++)
+            memcpy((uint8_t *)c->stagingPtr + (size_t)y * c->srcW * 2,
+                   (const uint8_t *)yuy2 + (size_t)y * pitch, (size_t)c->srcW * 2);
+    }
+
+    /* ---- pass 1: staging -> decode -> diff (no present) ---- */
+    VkCommandBuffer cb = c->cmd[c->frame];
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+
+    {
+        VkBufferMemoryBarrier bb;
+        memset(&bb, 0, sizeof(bb));
+        bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        bb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        bb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = c->staging; bb.offset = 0; bb.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 1, &bb, 0, NULL);
+    }
+    vkCmdFillBuffer(cb, c->statsBuf, 0, 16, 0);
+    {
+        VkMemoryBarrier mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    {
+        VkImageMemoryBarrier ib;
+        memset(&ib, 0, sizeof(ib));
+        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = c->yuy2Img;
+        ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib.subresourceRange.levelCount = 1;
+        ib.subresourceRange.layerCount = 1;
+        ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &ib);
+    }
+    {
+        VkBufferImageCopy region;
+        memset(&region, 0, sizeof(region));
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent.width = (uint32_t)(c->srcW / 2);
+        region.imageExtent.height = (uint32_t)c->srcH;
+        region.imageExtent.depth = 1;
+        vkCmdCopyBufferToImage(cb, c->staging, c->yuy2Img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+    {
+        VkImageMemoryBarrier ib;
+        memset(&ib, 0, sizeof(ib));
+        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = c->yuy2Img;
+        ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib.subresourceRange.levelCount = 1;
+        ib.subresourceRange.layerCount = 1;
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &ib);
+    }
+    /* rgba: build this frame's real image */
+    {
+        VkImageMemoryBarrier ib;
+        memset(&ib, 0, sizeof(ib));
+        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = c->rgbaImg;
+        ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib.subresourceRange.levelCount = 1;
+        ib.subresourceRange.layerCount = 1;
+        ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &ib);
+    }
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->compPipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->compLayout, 0, 1, &c->descC, 0, NULL);
+    vkCmdDispatch(cb, (uint32_t)((c->srcW + 7) / 8), (uint32_t)((c->srcH + 7) / 8), 1);
+
+    {
+        VkMemoryBarrier mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->diffPipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->diffLayout, 0, 1, &c->descD, 0, NULL);
+    vkCmdDispatch(cb, (uint32_t)((c->srcW + 15) / 16), (uint32_t)((c->srcH + 15) / 16), 1);
+
+    {
+        VkMemoryBarrier mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    {
+        VkBufferCopy bc2;
+        bc2.srcOffset = 0; bc2.dstOffset = 0; bc2.size = 16;
+        vkCmdCopyBuffer(cb, c->statsBuf, c->statsStg[c->frame], 1, &bc2);
+    }
+    /* rgba -> SRO for this frame's slot passes */
+    {
+        VkImageMemoryBarrier ib;
+        memset(&ib, 0, sizeof(ib));
+        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = c->rgbaImg;
+        ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ib.subresourceRange.levelCount = 1;
+        ib.subresourceRange.layerCount = 1;
+        ib.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+    }
+    vkEndCommandBuffer(cb);
+
+    {
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        r = vkQueueSubmit(c->queue, 1, &si, c->fence[c->frame]);
+        if (r != VK_SUCCESS) { seterr(c, "vkQueueSubmit(decode)", (int)r); return 2; }
+    }
+    {
+        LARGE_INTEGER a0, a1;
+        QueryPerformanceCounter(&a1);
+        a0 = a1;
+        vkWaitForFences(c->dev, 1, &c->fence[c->frame], VK_TRUE, 100000000ULL);
+        vkResetFences(c->dev, 1, &c->fence[c->frame]);
+        QueryPerformanceCounter(&a1);
+        if (trace) fprintf(stderr, "gen[%d]: decode wait %.2fms\n", dbg,
+                           (double)(a1.QuadPart - a0.QuadPart) * 1000.0 / (double)freq.QuadPart);
+    }
+
+    /* ---- how many output frames does this source interval owe? ---- */
+    QueryPerformanceCounter(&qn);
+    double now = (double)qn.QuadPart / (double)freq.QuadPart;
+    /*
+     * THE SOURCE RATE IS MEASURED, NEVER ASSUMED.
+     *
+     * Hardcoding 60 here would be wrong for every other source: a 30 fps console
+     * stream, a 24 fps film, a 120 fps game. The interval between real frames is
+     * the source period, smoothed so one late frame does not move a slot.
+     */
+    /*
+     * SOURCE INTERVAL = the gap between CAPTURE ARRIVALS, when the app can tell us.
+     * Using the gap between our own calls is wrong by construction: this function
+     * blocks to space frames on refreshes, so its call gap is source + our waiting,
+     * and feeding that back inflated the ratio (measured: source "52 fps", ratio
+     * 1.94 and 120 fps presented on a 100 Hz panel -- over-production, then more
+     * waiting). The arrival stamp is independent of anything the presenter does.
+     */
+    double dt = 0.0;
+    if (srcTimeMs > 0.0) {
+        if (c->genLastSrc > 0.0) {
+            double iv = (srcTimeMs - c->genLastSrc) * 0.001;
+            if (iv > 0.002 && iv < 0.5) dt = iv;
+        }
+        c->genLastSrc = srcTimeMs;
+    }
+    if (dt <= 0.0) dt = (c->genLastT > 0.0) ? (now - c->genLastT) : 0.0;
+    c->genLastT = now;
+    if (dt > 0.0 && dt < 0.5) {
+        c->genSrcMs = (c->genSrcMs > 0.0) ? (c->genSrcMs * 0.9 + dt * 100.0) : dt * 1000.0;
+    } else if (dt >= 0.5) {
+        /* a long gap (mode set, stall, window drag) must not be paid back as frames */
+        dt = (c->genSrcMs > 0.0) ? c->genSrcMs / 1000.0 : 1.0 / 60.0;
+    }
+    if (dt <= 0.0) dt = (c->genSrcMs > 0.0) ? c->genSrcMs / 1000.0 : 1.0 / 60.0;
+    /*
+     * Ratio-generic slot cap: ceil(panel / source) + 1, so 100/60 -> 3, 120/60 -> 3,
+     * 144/60 -> 4, 144/30 -> 6, 240/60 -> 5. The accumulator holds the exact
+     * average (1.667, 2.0, 2.4, 4.8, 4.0 ...), the cap only bounds the burst after
+     * a gap so the swapchain queue cannot be flooded.
+     */
+    double srcHz = (c->genSrcMs > 0.0) ? 1000.0 / c->genSrcMs : 60.0;
+    c->genCap = (int)(c->outHz / (srcHz > 1.0 ? srcHz : 1.0) + 1.999);
+    if (c->genCap < 2) c->genCap = 2;
+    if (c->genCap > 8) c->genCap = 8;
+    c->genAcc += c->outHz * dt;
+    int slots = (int)c->genAcc;
+    /*
+     * CAP THE BURST. outHz/srcHz = 1.667, so two presents per source frame is the
+     * largest honest burst; letting a long gap accumulate into 4 presents over-fills
+     * the swapchain queue, every present then blocks, the loop slows, the next gap
+     * is longer, and the accumulator asks for more again -- a feedback loop that
+     * measured 8.7 fps. The accumulator still holds the long-run average, so the
+     * extra frames are spread over the following source frames instead of bursting.
+     */
+    if (slots < 1) slots = 1;
+    if (slots > c->genCap) slots = c->genCap;
+    c->genAcc -= (double)slots;
+    if (trace) fprintf(stderr, "gen[%d]: slots=%d acc=%.3f dt=%.2fms\n", dbg, slots, c->genAcc, dt * 1000.0);
+
+    float bwf = (float)c->extent.width, bhf = (float)c->extent.height;
+    float sw = 1.0f, sh = 1.0f;
+    if (fitMode) {
+        float sx = bwf / (float)c->srcW, sy = bhf / (float)c->srcH;
+        float sc = (sx < sy) ? sx : sy;
+        sw = ((float)c->srcW * sc) / bwf;
+        sh = ((float)c->srcH * sc) / bhf;
+    }
+
+    /*
+     * PHASE, NOT SLOT INDEX.
+     *
+     * alpha = (slot+1)/slots restarts every source frame, so at a ratio like
+     * 100/60 (frames emitted in a 2,3,2,3 pattern) the displayed motion takes a
+     * big step then a small one -- the same judder it was meant to remove. Each
+     * OUTPUT refresh advances presentation time by one panel period, i.e. by
+     * srcMs/panelMs = 1/ratio in units of the prevReal->cur interval, so keep that
+     * ramp and clamp at 1.0 (the newest real frame). Whenever a new real frame
+     * becomes the interpolation source, the phase drops by one interval.
+     */
+    {
+        double ratio = (srcHz > 1.0) ? (c->outHz / srcHz) : 1.0;
+        if (ratio < 1.0) ratio = 1.0;
+        double step = 1.0 / ratio;
+        if (!c->prevRealValid) c->genPhase = 1.0;
+        if (c->genPhase > 1.5 || c->genPhase < 0.0) c->genPhase = step;   /* resync after a gap */
+
+        /*
+         * PRESENT ON SCHEDULE, ONE PER REFRESH.
+         *
+         * Measured before this: pace 16.25 ms, sd 2.01, only 3% of presents inside a
+         * quarter-refresh of the panel period -- because both slots were submitted
+         * back-to-back and then the app slept until the next source frame. With
+         * MAILBOX the second submit replaces the first in the queue, so a generated
+         * frame was simply thrown away and the picture still stepped every 16 ms.
+         *
+         * So each generated frame waits for its own slot deadline and is presented
+         * one panel period after the previous. That is what turns "100 fps on
+         * average" into 100 frames each landing on its own refresh.
+         */
+        double panelMs = (c->outHz > 1.0) ? 1000.0 / c->outHz : 10.0;
+        /*
+         * MINIMUM SPACING OF ONE REFRESH between presents.
+         *
+         * Deadlines tracked against a running counter drifted behind the real clock
+         * (the source interval is 16.67 ms and the panel is 10 ms, so the counter is
+         *   late and every second slot fired instantly). The measurement showed the
+         * consequence exactly: mean interval 10.01 ms -- correct on average -- with
+         * sd 5.98 and only 21% of presents on the beat, i.e. pairs 0.3 ms apart then
+         * a 20 ms hole. That is the stutter.
+         *
+         * So the rule is stated as a spacing instead: a present may not happen until
+         * one refresh (minus a small tolerance) has passed since the last one. If the
+         * accumulator owes two frames they come out 10 ms apart, and the next source
+         * frame simply waits the remainder of its own slot.
+         */
+        double minGap = panelMs * 0.9;
+
+        for (int sl = 0; sl < slots; sl++) {
+        {
+            for (;;) {
+                if (c->lastPresT <= 0.0) break;
+                double since = (qpc_dbl() - c->lastPresT) * 1000.0;
+                if (since >= minGap) break;
+                double rem = minGap - since;
+                if (rem > 2.0) Sleep(1);
+                else if (rem > 0.4) Sleep(0);
+                else YieldProcessor();
+            }
+        }
+        c->genPhase += step;
+        if (c->genPhase > 2.0) c->genPhase = 1.0;
+        {
+            double pt = qpc_dbl();
+            double pm = (c->outHz > 1.0) ? 1000.0 / c->outHz : 10.0;
+            if (c->lastPresT > 0.0) {
+                double iv = (pt - c->lastPresT) * 1000.0;
+                if (iv < 500.0) {
+                    c->paceN++; c->paceSum += iv; c->paceSum2 += iv * iv;
+                    if (iv > c->paceMax) c->paceMax = iv;
+                    if (iv > pm * 0.75 && iv < pm * 1.25) c->paceOn++;
+                }
+            }
+            c->lastPresT = pt;
+        }
+        double alpha = (c->genPhase >= 1.0) ? 1.0 : c->genPhase;
+        /*
+         * MOTION GATE. Blend = double image on anything that moves.
+         *
+         * A plain mix(prev, cur, a) is only a fair interpolation when the two frames
+         * are nearly the same picture. On a strafing character they are 16.7 ms
+         * apart, so the mix prints the character twice -- measured as the heavy
+         * ghosting that made the output feel slower than the 60 fps it came from.
+         *
+         * The cadence module already measures how much of the frame changed
+         * (maxBlockDiff over 16x16 blocks). Above the gate, blending buys nothing
+         * visually (fast motion masks judder, which is why film still works at 24)
+         * and costs a smear, so the real frame is presented instead. Below it -- slow
+         * pans, camera moves, static UI -- blending is clean and genuinely smooth.
+         */
+        double motion = c->content.maxBlockDiff;
+        /*
+         * The interpolator carries its own reliability test (bilateral SAD + an
+         * occlusion check), so it does not need a pre-gate: where the motion is
+         * untrustworthy it returns the plain frame by construction. The old
+         * motionGate below only guards the naive mix fallback used when the mcfi
+         * pipeline could not be created.
+         */
+        int wantBlend = (alpha < 0.999) && c->prevRealValid;
+        int blend = wantBlend && (!c->mcfiPipe || !c->descM) && (motion < c->motionGate);
+        c->presAll++;
+        if (wantBlend) c->presBlend++;
+
+        uint32_t img = 0;
+        LARGE_INTEGER q0, q1, q2, q3;
+        QueryPerformanceCounter(&q0);
+        r = vkAcquireNextImageKHR(c->dev, c->swap, 1000000000ULL,
+                                  c->semAcquire[c->frame], VK_NULL_HANDLE, &img);
+        QueryPerformanceCounter(&q1);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) return 1;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { seterr(c, "vkAcquireNextImageKHR(gen)", (int)r); return 2; }
+        c->lastImage = img;
+
+        VkCommandBuffer g = c->cmdGen[c->frame];
+        vkResetCommandBuffer(g, 0);
+        vkBeginCommandBuffer(g, &bi);
+
+        /* demo image -> GENERAL */
+        {
+            VkImageMemoryBarrier ib;
+            memset(&ib, 0, sizeof(ib));
+            ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.image = c->demoImg;
+            ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            ib.subresourceRange.levelCount = 1;
+            ib.subresourceRange.layerCount = 1;
+            ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+        }
+        float pcs[8];
+        pcs[0] = (float)alpha; pcs[1] = c->tvSharpen; pcs[2] = c->tvSat; pcs[3] = blend ? 1.0f : 0.0f;
+        osd_rect(c, &pcs[4]);   /* 0 width when nothing to show */
+        osd_layout_once(c, g);
+        /*
+         * Two-stage presentation.
+         *
+         *   blend tick -> mcfi writes a genuinely interpolated frame into pending,
+         *                 then tv reads pending and only applies sharpen/colour/OSD.
+         *   real tick  -> tv reads the real frame directly (descT1, blend = 0).
+         *
+         * The old single-stage path mixed the two real frames itself; that is what
+         * doubled the character. The interpolator decides per block whether the
+         * motion it found is trustworthy, so a bad vector degrades to the plain
+         * frame instead of smearing it.
+         */
+        VkDescriptorSet tset = c->descT1;
+        int useInterp = wantBlend && c->mcfiPipe && c->descM && !c->mcfiOff;
+
+        if (useInterp) {
+            VkImageMemoryBarrier pb;
+            memset(&pb, 0, sizeof(pb));
+            pb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            /* Claim the layout the image is ACTUALLY in. Undefined told the driver to
+               discard contents it might still be reading, which cost a full pipeline
+               stall on some frames (measured stops down to 22 Hz). */
+            pb.oldLayout = c->pendLayout ? c->pendLayout : VK_IMAGE_LAYOUT_UNDEFINED;
+            pb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            pb.srcQueueFamilyIndex = pb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            pb.image = c->pendingImg;
+            pb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            pb.subresourceRange.levelCount = 1;
+            pb.subresourceRange.layerCount = 1;
+            pb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &pb);
+
+            float mp2[8];
+            memset(mp2, 0, sizeof(mp2));
+            mp2[0] = (float)alpha;      /* time between prev and cur */
+            mp2[1] = 4.0f;              /* search radius, must match R in mcfi.comp */
+            vkCmdBindPipeline(g, VK_PIPELINE_BIND_POINT_COMPUTE, c->mcfiPipe);
+            vkCmdBindDescriptorSets(g, VK_PIPELINE_BIND_POINT_COMPUTE, c->tvLayout, 0, 1, &c->descM, 0, NULL);
+            vkCmdPushConstants(g, c->tvLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, mp2);
+            vkCmdDispatch(g, (uint32_t)((c->srcW + 15) / 16), (uint32_t)((c->srcH + 15) / 16), 1);
+
+            pb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            pb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            pb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            pb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &pb);
+
+            c->pendLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            tset = c->descT2;
+            pcs[0] = 0.0f;   /* the interpolated frame IS the blend; tv must not re-mix */
+            pcs[3] = 0.0f;
+        }
+
+        vkCmdBindPipeline(g, VK_PIPELINE_BIND_POINT_COMPUTE, c->tvPipe);
+        vkCmdBindDescriptorSets(g, VK_PIPELINE_BIND_POINT_COMPUTE, c->tvLayout, 0, 1, &tset, 0, NULL);
+        vkCmdPushConstants(g, c->tvLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pcs);
+        vkCmdDispatch(g, (uint32_t)((c->srcW + 7) / 8), (uint32_t)((c->srcH + 7) / 8), 1);
+
+        {
+            VkImageMemoryBarrier ib;
+            memset(&ib, 0, sizeof(ib));
+            ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.image = c->demoImg;
+            ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            ib.subresourceRange.levelCount = 1;
+            ib.subresourceRange.layerCount = 1;
+            ib.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+        }
+
+        VkRenderPassBeginInfo rbi;
+        memset(&rbi, 0, sizeof(rbi));
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = c->rp;
+        rbi.framebuffer = c->fbufs[img];
+        rbi.renderArea.extent = c->extent;
+        VkClearValue clear;
+        memset(&clear, 0, sizeof(clear));
+        clear.color.float32[3] = 1.0f;
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &clear;
+        vkCmdBeginRenderPass(g, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+
+        VkViewport vp;
+        memset(&vp, 0, sizeof(vp));
+        vp.width = bwf; vp.height = bhf; vp.maxDepth = 1.0f;
+        VkRect2D sc2;
+        memset(&sc2, 0, sizeof(sc2));
+        sc2.extent = c->extent;
+        vkCmdSetViewport(g, 0, 1, &vp);
+        vkCmdSetScissor(g, 0, 1, &sc2);
+        vkCmdBindPipeline(g, VK_PIPELINE_BIND_POINT_GRAPHICS, c->gfxPipe);
+        vkCmdBindDescriptorSets(g, VK_PIPELINE_BIND_POINT_GRAPHICS, c->gfxLayout, 0, 1, &c->descG2, 0, NULL);
+        float pcg[4] = { sw, sh, 0.0f, 0.0f };
+        vkCmdPushConstants(g, c->gfxLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, pcg);
+        vkCmdDraw(g, 3, 1, 0, 0);
+        vkCmdEndRenderPass(g);
+
+        /* after the last slot, this real frame becomes the interpolation source */
+        if (sl + 1 == slots) {
+            VkImageMemoryBarrier tr[2];
+            memset(tr, 0, sizeof(tr));
+            tr[0].sType = tr[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            tr[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            tr[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            tr[0].srcQueueFamilyIndex = tr[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            tr[0].image = c->rgbaImg;
+            tr[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            tr[0].subresourceRange.levelCount = 1;
+            tr[0].subresourceRange.layerCount = 1;
+            tr[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            tr[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            tr[1] = tr[0];
+            tr[1].image = c->prevRealImg;
+            tr[1].oldLayout = c->prevRealValid ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                               : VK_IMAGE_LAYOUT_UNDEFINED;
+            tr[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            tr[1].srcAccessMask = 0;
+            tr[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, tr);
+            VkImageCopy icp;
+            memset(&icp, 0, sizeof(icp));
+            icp.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            icp.srcSubresource.layerCount = 1;
+            icp.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            icp.dstSubresource.layerCount = 1;
+            icp.extent.width = (uint32_t)c->srcW;
+            icp.extent.height = (uint32_t)c->srcH;
+            icp.extent.depth = 1;
+            vkCmdCopyImage(g, c->rgbaImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           c->prevRealImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &icp);
+            VkImageMemoryBarrier bk;
+            memset(&bk, 0, sizeof(bk));
+            bk.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bk.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bk.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bk.srcQueueFamilyIndex = bk.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bk.image = c->prevRealImg;
+            bk.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            bk.subresourceRange.levelCount = 1;
+            bk.subresourceRange.layerCount = 1;
+            bk.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bk.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &bk);
+        }
+        vkEndCommandBuffer(g);
+
+        VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &c->semAcquire[c->frame];
+        si.pWaitDstStageMask = &waitStage;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &g;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &c->semRender[c->frame];
+        r = vkQueueSubmit(c->queue, 1, &si, c->fence[c->frame]);
+        if (r != VK_SUCCESS) { seterr(c, "vkQueueSubmit(gen slot)", (int)r); return 2; }
+
+        VkPresentInfoKHR pi;
+        memset(&pi, 0, sizeof(pi));
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &c->semRender[c->frame];
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &c->swap;
+        pi.pImageIndices = &img;
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        QueryPerformanceCounter(&q2);
+        r = vkQueuePresentKHR(c->queue, &pi);
+        QueryPerformanceCounter(&t1);
+        q3 = t1;
+        if (trace) fprintf(stderr, "gen[%d]: acq %.2f submit %.2f pres %.2f\n", dbg,
+                           (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)freq.QuadPart,
+                           (double)(q2.QuadPart - q1.QuadPart) * 1000.0 / (double)freq.QuadPart,
+                           (double)(q3.QuadPart - q2.QuadPart) * 1000.0 / (double)freq.QuadPart);
+        double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        if (ms > presMs) presMs = ms;
+
+        vkWaitForFences(c->dev, 1, &c->fence[c->frame], VK_TRUE, 100000000ULL);
+        vkResetFences(c->dev, 1, &c->fence[c->frame]);
+        c->presents++;
+
+        if (trace) fprintf(stderr, "gen[%d]: slot %d/%d alpha=%.2f blend=%d img=%u pres=%.2fms rc=%d\n",
+                            dbg, sl + 1, slots, alpha, blend, img, ms, (int)r);
+        if (sl + 1 == slots) c->prevRealValid = 1;
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) return 1;
+        if (r != VK_SUCCESS) { seterr(c, "vkQueuePresentKHR(gen)", (int)r); return 2; }
+        }
+        /* this frame's real image has become prevReal: the phase loses one interval */
+        c->genPhase -= 1.0;
+        if (c->genPhase < 0.0) c->genPhase = 0.0;
+    }
+
+    c->frameNo++;
+    c->frame = (c->frame + 1) % MAX_FRAMES_IN_FLIGHT;
+    if (outPresentMs) *outPresentMs = presMs;
+
+    /* self-contained telemetry: source rate in, presented rate out, ratio, latency
+       depth. Printed from the module so it is evidence even if no UI reads it. */
+    {
+        static unsigned long long lastP;
+        static double lastT;
+        static unsigned long long srcN;
+        (void)0;
+        double t = qpc_dbl();
+        srcN++;
+        /*
+         * PACING JITTER, not just average fps.
+         *
+         * Average rate can be exactly 100 while frames land raggedly (7 ms, 13 ms,
+         * 10 ms ...) -- and raggedy is what judder looks like. "Frame timing describes
+         * how long each frame takes to render, while frame pacing is the consistency
+         * of when frames are presented to the display", so measure the interval
+         * between presents: mean, standard deviation, worst, and the share that land
+         * within 25% of one panel period (i.e. actually on the beat).
+         */
+        /* NOTE: interval sampling happens at each PRESENT (in the slot loop), not
+           here -- sampling per call measured the app's frame gap (16.7 ms) and made
+           a correctly paced 100 Hz output look like a 16 ms stutter. */
+        if (lastT > 0.0 && t - lastT >= 2.0) {
+            double pfps = (double)(c->presents - lastP) / (t - lastT);
+            double sfps = (double)srcN / (t - lastT);
+            double shz = (c->genSrcMs > 0.0) ? 1000.0 / c->genSrcMs : 0.0;
+            double mean = c->paceN ? c->paceSum / (double)c->paceN : 0.0;
+            double var  = c->paceN ? (c->paceSum2 / (double)c->paceN) - mean * mean : 0.0;
+            double sd   = var > 0.0 ? sqrt(var) : 0.0;
+            double panelMs = c->outHz > 1.0 ? 1000.0 / c->outHz : 0.0;
+            fprintf(stderr, "gen: src %.2f fps -> presented %.2f fps (ratio %.3f, cap %d) "
+                            "srcMeasured %.2f Hz pres %s pace %.2fms sd %.2f max %.2f (on-beat %.0f%%) "
+                            "interp %.0f%% (motion %.3f gate %.3f)\n",
+                    sfps, pfps, shz > 0.0 ? c->outHz / shz : 0.0, c->genCap, shz,
+                    c->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX"
+                    : c->presentMode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "IMMEDIATE",
+                    mean, sd, c->paceMax,
+                    (panelMs > 0.0 && c->paceN) ? 100.0 * (double)c->paceOn / (double)c->paceN : 0.0,
+                    c->presAll ? 100.0 * (double)c->presBlend / (double)c->presAll : 0.0,
+                    c->content.maxBlockDiff, c->motionGate);
+            lastP = c->presents; lastT = t; srcN = 0;
+            c->paceSum = c->paceSum2 = c->paceMax = 0.0; c->paceN = c->paceOn = 0;
+            c->presAll = c->presBlend = 0;
+        } else if (lastT <= 0.0) { lastP = c->presents; lastT = t; srcN = 0; }
+    }
+    return 0;
+}
+
+void wubu_vk_set_gen(wubu_vk *c, int on, double outHz) {
+    if (!c) return;
+    /*
+     * Runtime switching is deliberately NOT supported.
+     *
+     * The present mode is baked into the swapchain, and this HWND refuses a
+     * replacement swapchain while the DXGI swapchain still owns the window -- the
+     * rebuild returns VK_ERROR_NATIVE_WINDOW_IN_USE_KHR (measured, not assumed).
+     * Choosing the wrong mode at create time is recoverable by restarting with
+     * WUBU_GEN_HZ set; pretending we can rebuild is not. So this reports the
+     * request and leaves the swapchain alone rather than tearing it down.
+     */
+    VkPresentModeKHR want = on ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+    if (c->presentMode != want) {
+        fprintf(stderr, "vk: gen=%d needs present mode %s but the swapchain was created %s; "
+                        "set WUBU_GEN_HZ before create (no rebuild on this HWND)\n",
+                on ? 1 : 0, want == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "IMMEDIATE",
+                c->presentMode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "IMMEDIATE");
+        return;
+    }
+    c->genOn = on ? 1 : 0;
+    c->outHz = (outHz > 1.0) ? outHz : 0.0;
+    c->genAcc = 0.0;
+    c->genLastT = 0.0;
+    c->prevRealValid = 0;
+    fprintf(stderr, "vk: gen %s out %.3f Hz, present FIFO(vsync)\n", c->genOn ? "ON" : "OFF", c->outHz);
+}
+
+int wubu_vk_get_gen(const wubu_vk *c) { return c ? c->genOn : 0; }
+
+/* Output frames presented so far -- the honest measure of frame generation:
+   source frames arriving is the app's fps, this is what the panel receives. */
+unsigned long long wubu_vk_presents(const wubu_vk *c) { return c ? c->presents : 0; }
+
+/* Measured source rate and the panel/source ratio actually in use. */
+void wubu_vk_gen_stats(const wubu_vk *c, double *srcHz, double *ratio) {
+    if (srcHz)  *srcHz  = (c && c->genSrcMs > 0.0) ? 1000.0 / c->genSrcMs : 0.0;
+    if (ratio)  *ratio  = (c && c->genSrcMs > 0.0) ? c->outHz / (1000.0 / c->genSrcMs) : 0.0;
+}
+
+/* Present mode as a short tag for telemetry: "MAIL", "FIFO", "IMMD". */
+const char *wubu_vk_present_mode(const wubu_vk *c) {
+    if (!c) return "?";
+    return c->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAIL"
+         : c->presentMode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "IMMD";
+}
+
+void wubu_vk_osd(wubu_vk *c, double seconds) {
+    if (!c) return;
+    c->osdUntil = qpc_dbl() + (seconds > 0.0 ? seconds : 1.8);
+}
+
+void wubu_vk_set_demo(wubu_vk *c, int on) {
+    if (!c) return;
+    c->demoOn = on ? 1 : 0;
+    wubu_vk_osd(c, 1.8);   /* the key must answer visibly */
+    /*
+     * THE LOOK LIVES HERE. A shopping-wall TV is: sharper edges, punchier colour,
+     * and motion smoothing. Sharpen+sat are applied by tv.comp in both the normal
+     * and the generated path, so this single switch changes the picture in either
+     * mode. Values are deliberately strong enough to be obvious side by side.
+     */
+    c->tvSharpen = on ? 0.85f : 0.0f;
+    c->tvSat     = on ? 1.28f : 1.0f;
+    /*
+     * Say it on the glass, the way a television does: a translucent pill with the
+     * mode name and what it is actually doing. Amber = enhanced, blue = standard.
+     */
+    if (on) {
+        char l2[64];
+        snprintf(l2, sizeof l2, "SHARP %d%%   COLOUR %d%%", (int)(c->tvSharpen * 100.0f + 0.5f),
+                 (int)((c->tvSat - 1.0f) * 100.0f + 0.5f));
+        osd_upload(c, "WUBU  TV MODE  ON", l2, 0xFFB400);
+    } else {
+        osd_upload(c, "WUBU  TV MODE  OFF", "STANDARD PICTURE", 0x2E7CFF);
+    }
+    c->pendingValid = 0;
+    c->prevRealValid = 0;
+}
+
+int wubu_vk_get_demo(const wubu_vk *c) { return c ? c->demoOn : 0; }
 
 void wubu_vk_content_get(wubu_vk *c, wubu_vk_content *out) {
     if (!out) return;

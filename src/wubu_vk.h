@@ -40,7 +40,16 @@ int      wubu_vk_resize(wubu_vk *c, int width, int height);
  * Returns 0 on success, non-zero when the swapchain went out of date (caller
  * should resize and retry next frame).
  */
-int      wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs);
+/*
+ * srcTimeMs is the CAPTURE ARRIVAL STAMP (same QPC base as the app's qpc_now),
+ * 0 if unknown. It is passed in because the module cannot measure the source rate
+ * from the gaps between its own calls: the presenter deliberately blocks to space
+ * frames on the panel's refreshes, so those gaps include our own waiting. Measuring
+ * the source that way made a correctly paced 100 Hz output look like a 52 fps
+ * source, which pushed the ratio the wrong way. The stamp is the truth.
+ */
+int      wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
+                       double srcTimeMs);
 
 /* One-line state for the window title: device name, present mode, image count. */
 const char *wubu_vk_note(const wubu_vk *c);
@@ -67,4 +76,35 @@ typedef struct {
 } wubu_vk_content;
 
 void wubu_vk_content_get(wubu_vk *c, wubu_vk_content *out);
+
+/*
+ * F1 "store TV" demo mode.
+ *
+ * ON: sharpen + saturation on every frame, and frame interpolation ONLY when the
+ * cadence shows the content is genuinely slower than the output (period >= 2, i.e.
+ * 30 fps in a 60 Hz signal). The interpolation costs one tick of latency by
+ * construction -- mid(prev,cur) cannot be shown before cur has arrived.
+ * OFF: the plain decoded frame, no extra passes.
+ */
+void wubu_vk_osd(wubu_vk *c, double seconds);
+void wubu_vk_set_demo(wubu_vk *c, int on);
+int  wubu_vk_get_demo(const wubu_vk *c);
+
+/*
+ * FIXED-RATIO FRAME GENERATION for a panel faster than the content.
+ *
+ * 60 fps into 100 Hz is 1.667 refreshes per frame: the picture is held 2,2,1
+ * refreshes (judder) and, presenting on arrival, lands mid-scan (tearing). With
+ * gen ON the swapchain is rebuilt as FIFO and every refresh gets its own frame --
+ * mix(prevReal, cur, alpha) for the slots between two real frames.
+ *
+ * Cost, by construction: the output runs one source interval behind (interpolation
+ * cannot show a frame that has not arrived) plus up to one refresh of vsync.
+ * outHz is the panel refresh; 0 disables. Returns 0 on success.
+ */
+void wubu_vk_set_gen(wubu_vk *c, int on, double outHz);
+int  wubu_vk_get_gen(const wubu_vk *c);
+unsigned long long wubu_vk_presents(const wubu_vk *c);
+void wubu_vk_gen_stats(const wubu_vk *c, double *srcHz, double *ratio);
+const char *wubu_vk_present_mode(const wubu_vk *c);
 #endif

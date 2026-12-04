@@ -1,0 +1,5 @@
+WuBuCapture  29.7 fps (ren 120/dup 0)  lat 5.0/14.0 -> 26.5/45.4  pres 12.01/0.0/100.5  work 16.00/96.28  cap 5.13/44.1  capid 5  blank-paced  dxgi:settling
+WuBuCapture  60.3 fps (ren 440/dup 0)  lat 6.0/14.3 -> 23.6/41.8  pres 8.53/0.0/100.5  work 10.12/96.28  cap 3.30/44.1  capid 12  blank-paced  16.68ms/59.94Hz lat 0.0 gl 4 (53h/32d)
+WuBuCapture  59.5 fps (ren 760/dup 0)  lat 5.4/14.0 -> 21.0/30.9  pres 3.08/5.0/30.7  work 9.12/16.62  cap 1.89/22.5  capid 18  blank-paced  16.68ms/59.94Hz lat 0.0 gl 4 (53h/32d)
+WuBuCapture  60.0 fps (ren 1060/dup 0)  lat 5.7/13.6 -> 21.3/30.9  pres 2.99/5.0/30.7  work 9.12/16.62  cap 1.96/22.0  capid 24  blank-paced  16.68ms/59.94Hz lat 0.0 gl 4 (53h/32d)
+WuBuCapture  59.1 fps (ren 1140/dup 0)  lat 6.1/13.9 -> 21.9/31.1  pres 2.53/7.2/30.7  work 4.44/11.67  cap 1.88/22.8  capid 25  blank-paced  16.68ms/59.94Hz lat 0.0 gl 4 (53h/32d)

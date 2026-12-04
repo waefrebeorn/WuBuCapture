@@ -1,0 +1,128 @@
+#version 450
+/*
+ * mcfi.comp -- motion-compensated frame interpolation, one pass, no motion vectors
+ * supplied by anyone (a capture card cannot give us the game's own MVs, which is
+ * exactly why FSR3 is unusable here).
+ *
+ * WHY THIS REPLACES THE BLEND
+ *
+ * The first generator mixed the previous and current real frames. That is only
+ * correct when the two frames are almost the same picture. On real gameplay they
+ * are 16.7 ms apart, so a plain mix prints the character twice -- the heavy
+ * ghosting that was measured on screen and made the output feel SLOWER than the
+ * 60 fps it came from. Turning the blend off removes the ghost but brings back
+ * judder, i.e. no smoothing at all. Neither is frame generation.
+ *
+ * What televisions do (MEMC) and what FidelityFX Frame Interpolation does with the
+ * engine's help, we do from the pixels alone, bidirectionally:
+ *
+ *   1. MOTION ESTIMATION. Each 16x16 block searches a 13x13 window of candidate
+ *      offsets for the minimum bilateral SAD between prev and cur. This is the
+ *      standard block-matching estimator; the search is done by the 169 threads of
+ *      a 256-thread workgroup and reduced with a shared atomicMin, so a block costs
+ *      one candidate per thread instead of 169 per thread.
+ *
+ *   2. INTERPOLATION WITH AN OCCLUSION TEST. The block's vector tells us where that
+ *      patch was in prev and where it will be in cur, so the sample at time a is
+ *      taken from prev at p + a*mv and from cur at p - (1-a)*mv. If those two
+ *      samples agree, the motion is real and the mix is safe. If they disagree
+ *      (one of them lands on an occluded region -- a hand passing over a wall), the
+ *      warped sample is untrustworthy and the pass falls back to the unwarped
+ *      current frame. That single test is what stops ghosts appearing over
+ *      disocclusions, and it is the "motion-divergence-guided occlusion handling"
+ *      idea from the MCFI literature in its cheapest useful form.
+ *
+ * push constant: x = alpha (time between prev and cur), y = search radius,
+ *                z = sharpen amount, w = mode (unused here, keeps layout parity)
+ */
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D uPrev;
+layout(binding = 1) uniform sampler2D uCur;
+layout(binding = 2, rgba8) uniform image2D uOut;
+layout(binding = 3) uniform sampler2D uOsd;   /* parity only; the tv pass composites it */
+
+layout(push_constant) uniform PC {
+    vec4 params;
+    vec4 osd;
+} pc;
+
+const int R = 4;          /* radius 4 -> 81 candidates; the occlusion test absorbs the
+                             coarser estimate, and 169 candidates measured 45 fps */
+const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
+
+shared uint sBest;        /* packed (sad << 12) | candidate index */
+shared ivec2 sMv;
+shared float sSad;
+
+float lumaAt(sampler2D t, ivec2 p, ivec2 mx) {
+    return dot(texelFetch(t, clamp(p, ivec2(0), mx), 0).rgb, LUMA709);
+}
+
+void main() {
+    ivec2 dim = imageSize(uOut);
+    ivec2 blockOrigin = ivec2(gl_WorkGroupID.xy) * 16;
+    ivec2 mx = dim - 1;
+    int tid = int(gl_LocalInvocationIndex);
+
+    if (tid == 0) {
+        sBest = 0xFFFFFFFFu;
+        sMv = ivec2(0);
+        sSad = 1e9;
+    }
+    barrier();
+
+    /* ---- 1. one candidate offset per thread ---- */
+    int ncand = (2 * R + 1) * (2 * R + 1);
+    if (tid < ncand) {
+        ivec2 off = ivec2(tid % (2 * R + 1) - R, tid / (2 * R + 1) - R);
+        uint sad = 0u;
+        /* 8x8 samples inside the 16x16 block (stride 2): a quarter of the fetches,
+           and the estimator only needs the coarse shape of the error surface. */
+        for (int y = 0; y < 16; y += 4) {
+            for (int x = 0; x < 16; x += 4) {   /* 16 probes: 4x cheaper than stride 2 */
+                ivec2 q = blockOrigin + ivec2(x, y);
+                float a = lumaAt(uPrev, q + off, mx);
+                float b = lumaAt(uCur,  q,       mx);
+                sad += uint(abs(a - b) * 255.0);
+            }
+        }
+        if (sad > 0xFFFFFu) sad = 0xFFFFFu;
+        atomicMin(sBest, (sad << 12) | uint(tid));   /* GLSL atomics take the variable, not &x */
+    }
+    barrier();
+
+    uint packed = sBest;
+    int winner = int(packed & 0xFFFu);
+    ivec2 mv = ivec2(winner % (2 * R + 1) - R, winner / (2 * R + 1) - R);
+    float sadBest = float(packed >> 12) / 16.0;   /* per-probe mean error */   /* per-sample average error, 0..255 */
+
+    /* ---- 2. warp both frames to time alpha and blend with the occlusion test ---- */
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= dim.x || p.y >= dim.y) return;
+
+    float a = clamp(pc.params.x, 0.0, 1.0);
+    vec2 f = vec2(p);
+    ivec2 pp = ivec2(round(f + vec2(mv) * a));            /* where this pixel was */
+    ivec2 cp = ivec2(round(f - vec2(mv) * (1.0 - a)));    /* where it is going    */
+
+    vec3 sp = texelFetch(uPrev, clamp(pp, ivec2(0), mx), 0).rgb;
+    vec3 sc = texelFetch(uCur,  clamp(cp, ivec2(0), mx), 0).rgb;
+    vec3 plain = texelFetch(uCur, p, 0).rgb;
+
+    /* Agreement between the two warped samples: high = same real motion, low = one
+       of them is occluded (or the vector is wrong for this block). */
+    float diff = length(sp - sc);
+    float trust = exp(-diff * diff * 6.0);
+
+    vec3 col = mix(sp, sc, a);
+    /* where the warp disagrees, believe only the unwarped current frame */
+    col = mix(plain, col, trust);
+
+    /* A block with a huge residual has no reliable motion at all (cut, flash,
+       fast spin): fall back to the plain frame there too. */
+    float reliable = 1.0 - smoothstep(18.0, 40.0, sadBest);
+    col = mix(plain, col, reliable);
+
+    imageStore(uOut, p, vec4(clamp(col, 0.0, 1.0), 1.0));
+}

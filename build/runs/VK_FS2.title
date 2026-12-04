@@ -1,0 +1,4 @@
+WuBuCapture  61.3 fps (ren 180/dup 0)  lat 0.4/1.6 -> 2.3/3.3  pres 9.91/0.0/137.9  work 18.2/137.9  up 0.00/0.00 dr 0.00/0.00  cap 3.07/35.5  capid 7  tear/arrival  dxgi:settling  cap2dis n/a  mfq 16.0+30.4
+WuBuCapture  61.1 fps (ren 480/dup 0)  lat 0.2/0.4 -> 1.7/3.0  pres 6.38/0.0/137.9  work 17.7/42.1  up 0.00/0.00 dr 0.00/0.00  cap 2.14/42.0  capid 13  tear/arrival  dxgi:settling  cap2dis n/a  mfq 15.8+30.5
+WuBuCapture  61.2 fps (ren 800/dup 0)  lat 0.0/0.1 -> 1.4/2.7  pres 2.22/4.8/42.1  work 17.7/21.2  up 0.00/0.00 dr 0.00/0.00  cap 1.89/42.0  capid 20  tear/arrival  dxgi:settling  cap2dis n/a  mfq 15.8+30.5
+WuBuCapture  61.3 fps (ren 880/dup 0)  lat 0.0/0.1 -> 1.5/2.7  pres 2.08/4.8/42.1  work 17.5/20.6  up 0.00/0.00 dr 0.00/0.00  cap 1.89/42.0  capid 22  tear/arrival  dxgi:settling  cap2dis n/a  mfq 15.8+30.5

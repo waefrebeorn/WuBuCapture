@@ -1,0 +1,4 @@
+WuBuCapture  60.4 fps (ren 180/dup 0)  lat 0.2/0.5 -> 3.1/4.7  pres 3.23/0.0/43.7  work 18.4/43.7  up 0.00/0.00 dr 0.00/0.00  cap 1.89/23.1  capid 6  tear/arrival  dxgi:settling  cap2dis n/a  mfq 15.9+5.2  cnet 61.0Hz p1 d255.0/41.0
+WuBuCapture  61.6 fps (ren 500/dup 0)  lat 0.2/0.5 -> 3.1/4.7  pres 3.24/0.0/51.3  work 18.5/32.4  up 0.00/0.00 dr 0.00/0.00  cap 1.02/20.2  capid 13  tear/arrival  dxgi:settling  cap2dis n/a  mfq 15.9+5.2  cnet 61.4Hz p1 d255.0/49.3 pfps 100.1 MAIL
+WuBuCapture  61.2 fps (ren 820/dup 0)  lat 0.1/0.3 -> 2.8/4.5  pres 2.07/2.6/32.4  work 17.9/21.8  up 0.00/0.00 dr 0.00/0.00  cap 0.95/20.6  capid 20  tear/arrival  dxgi:settling  cap2dis n/a  mfq 15.9+5.2  cnet 61.2Hz p1 d236.0/40.7
+WuBuCapture  61.6 fps (ren 900/dup 0)  lat 0.1/0.2 -> 2.8/4.3  pres 1.77/5.5/29.3  work 17.9/21.8  up 0.00/0.00 dr 0.00/0.00  cap 0.92/20.6  capid 21  tear/arrival  dxgi:settling  cap2dis n/a  mfq 15.9+5.2  cnet 61.5Hz p1 d255.0/64.6

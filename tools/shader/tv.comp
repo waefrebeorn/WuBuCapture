@@ -1,0 +1,91 @@
+#version 450
+/*
+ * tv.comp -- the "store TV demo" look, one pass: frame blend + sharpen + colour.
+ *
+ * What the TVs in a shop do to make the picture pop is not magic, it is three
+ * cheap things stacked:
+ *
+ *   1. FRAME INTERPOLATION. A 30 fps game inside a 60 Hz signal arrives as
+ *      A A B B. Showing mid(prev, cur) on the tick a new frame arrives, and the
+ *      real frame on its duplicate tick, turns that into A A mid B mid C -- the
+ *      cadence is unchanged but the motion reads as continuous. This costs one
+ *      tick of latency and is only switched on when wubu_cadence says the
+ *      content really is slower than the output (period >= 2); blending two
+ *      genuinely different 60 fps frames would just smear them.
+ *
+ *   2. SHARPNESS. Unsharp mask over the 4-neighbourhood. Deliberately the plain
+ *      version: an edge-adaptive kernel (FSR's RCAS) is the next step, but this
+ *      one is 5 taps and its behaviour is predictable -- it cannot ring outside
+ *      the source range because the result is clamped.
+ *
+ *   3. COLOUR. Saturation around Rec.709 luma. A shop TV ships with saturation
+ *      and contrast pushed, which is why the same film looks "better" there.
+ *
+ * push constant: x = blend alpha, y = sharpen amount, z = saturation, w = mode
+ *   mode 0: pass uMain through (no interpolation)
+ *   mode 1: mix(uOther, uMain, alpha)   (alpha 0.5 = the midpoint frame)
+ */
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D uMain;
+layout(binding = 1) uniform sampler2D uOther;
+layout(binding = 2, rgba8) uniform image2D uOut;
+/* OSD overlay, rasterised on the CPU (wubu_osd.c) and composited here so the
+   presenter needs no second pipeline or blend state. */
+layout(binding = 3) uniform sampler2D uOsd;
+
+layout(push_constant) uniform Push {
+    vec4 params;   /* x blend alpha, y sharpen, z saturation, w mode */
+    vec4 osd;      /* xy = top-left in texels, zw = size in texels; z<=0 = inactive */
+} pc;
+
+const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
+
+void main() {
+    ivec2 p   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = imageSize(uOut);
+    if (p.x >= dim.x || p.y >= dim.y) return;
+    ivec2 mx = dim - 1;
+
+    vec3 m = texelFetch(uMain, p, 0).rgb;
+    vec3 base = (pc.params.w > 0.5) ? mix(texelFetch(uOther, p, 0).rgb, m, pc.params.x) : m;
+
+    /* 4-neighbour unsharp, clamped so it can only reshape an edge, never invent
+       values outside the range of its own neighbourhood. */
+    if (pc.params.y > 0.0) {
+        vec3 n = texelFetch(uMain, clamp(p + ivec2(0, -1), ivec2(0), mx), 0).rgb;
+        vec3 s = texelFetch(uMain, clamp(p + ivec2(0,  1), ivec2(0), mx), 0).rgb;
+        vec3 w = texelFetch(uMain, clamp(p + ivec2(-1, 0), ivec2(0), mx), 0).rgb;
+        vec3 e = texelFetch(uMain, clamp(p + ivec2( 1, 0), ivec2(0), mx), 0).rgb;
+        if (pc.params.w > 0.5) {
+            /* sharpen the interpolated frame, so take the neighbours of the blend */
+            vec3 o = texelFetch(uOther, clamp(p + ivec2(0, -1), ivec2(0), mx), 0).rgb;
+            vec3 o2 = texelFetch(uOther, clamp(p + ivec2(0, 1), ivec2(0), mx), 0).rgb;
+            vec3 o3 = texelFetch(uOther, clamp(p + ivec2(-1, 0), ivec2(0), mx), 0).rgb;
+            vec3 o4 = texelFetch(uOther, clamp(p + ivec2(1, 0), ivec2(0), mx), 0).rgb;
+            float a = pc.params.x;
+            n = mix(o,  n,  a); s = mix(o2, s, a);
+            w = mix(o3, w, a); e = mix(o4, e, a);
+        }
+        vec3 avg = 0.25 * (n + s + w + e);
+        base = clamp(base + pc.params.y * (base - avg), vec3(0.0), vec3(1.0));
+    }
+
+    /* saturation around luma; 1.0 = untouched */
+    float y = dot(base, LUMA709);
+    vec3 col = mix(vec3(y), base, pc.params.z);
+
+    col = clamp(col, 0.0, 1.0);
+
+    /* TV-style OSD: soft overlay, alpha from the source, so it reads as a channel
+       label rather than a debug rectangle. */
+    if (pc.osd.z > 0.0) {
+        vec2 q = (vec2(p) + 0.5 - pc.osd.xy) / vec2(pc.osd.z, pc.osd.w);
+        if (q.x >= 0.0 && q.x < 1.0 && q.y >= 0.0 && q.y < 1.0) {
+            vec4 s = texture(uOsd, q);
+            col = mix(col, s.rgb, s.a);
+        }
+    }
+
+    imageStore(uOut, p, vec4(col, 1.0));
+}

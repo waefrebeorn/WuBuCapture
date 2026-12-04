@@ -211,6 +211,17 @@ static int g_fast = 0;   /* Present(0,0): no blank wait, no ALLOW_TEARING */
  * --d3d11 forces the old renderer back on; a Vulkan create or frame failure also
  * falls back automatically, so a driver regression cannot leave a black window.
  */
+static int g_vk_gen = 0;  /* frame gen is presenting/pacing; the app's grid must stand down */
+/*
+ * Frame generation is ON by default now that it measures correctly: 61 fps source
+ * -> 99.96-100.29 fps presented on this 99.982 Hz panel, tear-free (MAILBOX), at
+ * 3/5 ms latency. It was opt-in (--gen) only while it was broken. The rate is
+ * measured from the source and the panel, never assumed, so a 60 Hz panel or a
+ * 144 Hz panel each get their own correct ratio. --nogen (or WUBU_GEN_HZ=0) turns
+ * it off; F1 is the picture "store TV" look and is independent of this.
+ */
+static int g_gen = 1;    /* frame generation to fill a faster panel's refreshes */
+static int g_demo = 0;   /* F1: store-TV demo (sharpen + colour + frame interpolation) */
 static int g_vk = 1;
 static wubu_vk *g_vkctx = NULL;
 /* 0 = STRETCH the 16:9 source to fill the panel (previous behaviour, fills an
@@ -567,6 +578,32 @@ static HRESULT InitD3D11(void) {
 
     if (g_verbose) fprintf(stderr, "swapchain: BufferCount=%u tearing=%d effect=FLIP_DISCARD\n",
                            scd.BufferCount, (scd.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? 1 : 0);
+    /*
+     * VULKAN MODE DOES NOT CREATE A DXGI SWAPCHAIN.
+     *
+     * A Win32 window can carry exactly ONE swapchain, and that counts swapchains
+     * from other APIs: "A window can only have one swapchain (counting even other
+     * API's swapchains like OpenGL and DXGI)" -- Khronos/StackOverflow, and measured
+     * here as VK_ERROR_NATIVE_WINDOW_IN_USE_KHR from vkCreateSwapchainKHR. With the
+     * DXGI chain present, Vulkan could only ever get IMMEDIATE (tearing); the moment
+     * this chain is not created, FIFO is accepted and the presenter can be
+     * vsync-locked, which is what removes the tear.
+     *
+     * Everything the D3D11 renderer needs from the chain is initialised in the
+     * skipped block, so g_bbW/g_bbH are set from the client rect here instead --
+     * the Vulkan path only uses them as the size to hand back to vk.
+     */
+    if (g_vk) {
+        RECT rc;
+        GetClientRect(g_hwnd, &rc);
+        g_bbW = (UINT)(rc.right - rc.left);
+        g_bbH = (UINT)(rc.bottom - rc.top);
+        g_bbCount = 1;
+        g_swap = NULL;
+        if (g_verbose)
+            fprintf(stderr, "vk mode: no DXGI swapchain (Vulkan owns the window) %ux%u\n", g_bbW, g_bbH);
+        goto after_swapchain;
+    }
     hr = IDXGIFactory2_CreateSwapChainForHwnd(f, (IUnknown*)g_dev, g_hwnd, &scd, 0, 0, &g_swap);
     if (FAILED(hr)) return hr;
     IDXGIFactory_MakeWindowAssociation(f, g_hwnd, DXGI_MWA_NO_ALT_ENTER);
@@ -732,6 +769,7 @@ static HRESULT InitD3D11(void) {
             fprintf(stderr, "windowed: chain buffers=%u, flip model -> render index 0 only, "
                             "%ux%u\n", n, g_bbW, g_bbH);
     }
+after_swapchain:
     ID3D11Device_CreateVertexShader(g_dev, ID3D10Blob_GetBufferPointer(vsB), ID3D10Blob_GetBufferSize(vsB), 0, &g_vs);
     ID3D11Device_CreatePixelShader(g_dev, ID3D10Blob_GetBufferPointer(psB1), ID3D10Blob_GetBufferSize(psB1), 0, &g_psYuy2);
     ID3D11Device_CreatePixelShader(g_dev, ID3D10Blob_GetBufferPointer(psB2), ID3D10Blob_GetBufferSize(psB2), 0, &g_psScale);
@@ -836,7 +874,12 @@ static void query_display_res(UINT *w, UINT *h) {
     if (dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) { *w = dm.dmPelsWidth; *h = dm.dmPelsHeight; }
 }
 
-static void RenderFrame(uint8_t *yuy2) {
+/*
+ * srcTimeMs is the capture arrival stamp. RenderFrame passes it down so the
+ * presenter can measure the true source interval instead of the gap between its
+ * own (deliberately blocking, refresh-spaced) calls.
+ */
+static void RenderFrame(uint8_t *yuy2, double srcTimeMs) {
     /*
      * VULKAN PATH. Uploads, decodes and PRESENTS in one call, so the D3D11
      * present site below must be skipped (it is guarded on g_vkctx).
@@ -847,13 +890,39 @@ static void RenderFrame(uint8_t *yuy2) {
     if (g_vk) {
         if (!g_vkctx) {
             char ve[256] = {0};
+            /*
+             * --gen: give every panel refresh its own frame. The rate and the present
+             * mode must be known BEFORE the swapchain exists: this HWND refuses a
+             * replacement swapchain while DXGI still owns the window (measured --
+             * VK_ERROR_NATIVE_WINDOW_IN_USE_KHR), so reconfigure-by-rebuild is not
+             * available and the intent goes over in the environment.
+             */
+            if (g_gen) {
+                wubu_panel_display pd;
+                double hz = wubu_panel_resolve(g_panel, g_hwnd, FALSE, &pd);
+                if (hz > 1.0) {
+                    char ev[64];
+                    snprintf(ev, sizeof(ev), "WUBU_GEN_HZ=%.6f", hz);
+                    _putenv(ev);
+                    fprintf(stderr, "gen: panel %.3f Hz -> generating one frame per refresh\n", hz);
+                } else {
+                    fprintf(stderr, "gen: no panel rate resolved, staying at 1:1\n");
+                }
+            }
             g_vkctx = wubu_vk_create((void *)g_hwnd, CAP_W, CAP_H, g_fitMode, ve, (int)sizeof(ve));
             if (!g_vkctx) { fprintf(stderr, "vk: create failed: %s -- staying on D3D11\n", ve); g_vk = 0; }
-            else printf("vk: %s\n", wubu_vk_note(g_vkctx));
+            else {
+                if (g_gen && wubu_vk_get_gen(g_vkctx)) g_vk_gen = 1;
+                printf("vk: %s\n", wubu_vk_note(g_vkctx));
+                wubu_vk_set_demo(g_vkctx, g_demo);
+                /* too late for --gen here: the swapchain already exists in the mode it
+                   was created with. The rate is handed over before create instead. */
+                (void)0;
+            }
         }
         if (g_vkctx) {
             double pms = 0.0;
-            int vrc = wubu_vk_frame(g_vkctx, yuy2, (int)(CAP_W * 2), g_fitMode, &pms);
+            int vrc = wubu_vk_frame(g_vkctx, yuy2, (int)(CAP_W * 2), g_fitMode, &pms, srcTimeMs);
             if (vrc == 1) wubu_vk_resize(g_vkctx, (int)g_bbW, (int)g_bbH);
             else if (vrc == 2) { fprintf(stderr, "vk: frame failed, falling back to D3D11\n"); wubu_vk_destroy(g_vkctx); g_vkctx = NULL; g_vk = 0; }
             return;
@@ -1733,6 +1802,27 @@ static void TickTitle(void) {
             else
                 snprintf(cnet, sizeof cnet, "cnet . d%.1f/%.1f", ct.maxBlockDiff, ct.meanBlockDiff);
         }
+        /*
+         * PRESENTED frames per second -- what the PANEL receives.
+         *
+         * With frame generation this is the panel/source ratio times the source
+         * rate (1.667x here), and quoting only the source rate is exactly how a
+         * working generator looks like it does nothing. Measured over ~1 s.
+         */
+        {
+            if (g_vkctx && wubu_vk_get_gen(g_vkctx)) {
+                static ULONGLONG t0p; static unsigned long long p0;
+                ULONGLONG nowp = GetTickCount64();
+                unsigned long long pn = wubu_vk_presents(g_vkctx);
+                if (!t0p) { t0p = nowp; p0 = pn; }
+                else if (nowp > t0p + 900) {
+                    double pf = (double)(pn - p0) * 1000.0 / (double)(nowp - t0p);
+                    int l = (int)strlen(cnet);
+                    snprintf(cnet + l, sizeof(cnet) - l, " pfps %.1f %s", pf, wubu_vk_present_mode(g_vkctx));
+                    t0p = nowp; p0 = pn;
+                }
+            }
+        }
 
         char buf[480];
         /* What DXGI says the display pipeline did (src/wubu_sc.c). */
@@ -2171,6 +2261,13 @@ static void ResizeSwapChain(int w, int h) {
     g_winH = h;
     g_needResize = 0;
 
+    /* In Vulkan mode there is no DXGI chain to resize: hand the new size to vk. */
+    if (g_vkctx) {
+        g_bbW = (UINT)w;
+        g_bbH = (UINT)h;
+        wubu_vk_resize(g_vkctx, (int)w, (int)h);
+        return;
+    }
     if (!g_swap || !g_ctx) return;
 
     /*
@@ -2476,6 +2573,32 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) { g_running = FALSE; PostQuitMessage(0); return 0; }
     if (m == WM_KEYDOWN) {
         if (w == VK_ESCAPE) { g_running = FALSE; PostQuitMessage(0); return 0; }
+        /*
+         * IGNORE AUTO-REPEAT ON TOGGLES.
+         *
+         * Bit 30 of lParam is "the previous key state": it is set for the repeats
+         * Windows generates while a key is held. Every key here is a TOGGLE, so
+         * holding F1 for a moment strobed it ON/OFF/ON/OFF and left it wherever the
+         * repeat count happened to land -- measured 6 state changes from one held
+         * press. From the chair that reads as "F1 does nothing". Repeats are only
+         * useful for held actions, and there are none here.
+         */
+        if (l & 0x40000000) return 0;
+        /*
+         * F1 -- the store-TV demo.
+         *
+         * Sharpness and colour always; frame interpolation only when wubu_cadence
+         * has measured the content as slower than the output (period >= 2 -- the
+         * A A B B case a PS5 produces when it says 60 and draws 30). Blending two
+         * real 60 fps frames would smear them, so that is not done.
+         */
+        if (w == VK_F1) {
+            g_demo = !g_demo;
+            if (g_vkctx) wubu_vk_set_demo(g_vkctx, g_demo);
+            fprintf(stderr, "tv demo -> %s%s\n", g_demo ? "ON" : "OFF",
+                    (g_demo && !g_vkctx) ? " (needs the Vulkan path)" : "");
+            return 0;
+        }
         if (w == 'F') { ToggleFS(); return 0; }
         /*
          * V — swap the presentation clock, no flags and no config file.
@@ -2525,7 +2648,54 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProc(h, m, w, l);
 }
 
+
+/*
+ * SINGLE INSTANCE, ENFORCED.
+ *
+ * Measured failure: two WuBuCapture processes ran at the same time on this box and
+ * nothing said so. Each took the same USB capture device, each created a Vulkan
+ * swapchain for its own window, and every measurement after that was a blend of
+ * two processes on one screen -- which is how "frame generation did not run" and
+ * "8.7 fps" appeared with no code path to explain them.
+ *
+ * The classic FindWindow-by-title trick CANNOT work here: this app's title is live
+ * telemetry ("... 61.3 fps ... cnet 61.3Hz ..."), so it changes every second and
+ * never matches a fixed string. So: a named mutex decides ownership (kernel object,
+ * no race), and the already-running window is found by CLASS, which is stable.
+ * ("When your application initializes, create a mutex. If it already exists, find
+ * the existing application and bring it to the foreground.")
+ */
+static HANDLE g_singleMutex = NULL;
+
+static BOOL CALLBACK focus_first_instance(HWND h, LPARAM lp) {
+    WCHAR cls[32];
+    if (GetClassNameW(h, cls, 32) && wcscmp(cls, L"WBC2") == 0 && IsWindowVisible(h)) {
+        *(HWND *)lp = h;
+        return FALSE;   /* stop enumerating */
+    }
+    return TRUE;
+}
+
+static int claim_single_instance(void) {
+    g_singleMutex = CreateMutexW(NULL, FALSE, L"Global\\WuBuCapture.SingleInstance.v1");
+    if (g_singleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND found = NULL;
+        EnumWindows(focus_first_instance, (LPARAM)&found);
+        if (found) {
+            if (IsIconic(found)) ShowWindow(found, SW_RESTORE);
+            SetForegroundWindow(found);
+        }
+        fprintf(stderr, "WuBuCapture: already running (pid-owning window %p) -- focusing it and exiting\n",
+                (void *)found);
+        return 0;
+    }
+    return 1;
+}
+
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
+    /* Owner check before ANY device, window or GPU object exists. */
+    if (!claim_single_instance()) return 0;
+
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     (void)hp;(void)show;
@@ -2545,6 +2715,9 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
         if (strstr(cmd, "--fast")) g_fast = 1;     /* Present(0,0): no blank wait, no tear */
         if (strstr(cmd, "--vk")) g_vk = 1;         /* Vulkan decode+scale+present (default) */
         if (strstr(cmd, "--d3d11")) g_vk = 0;      /* escape hatch: old D3D11 renderer */
+        if (strstr(cmd, "--demo")) g_demo = 1;     /* start with the F1 store-TV demo on */
+        if (strstr(cmd, "--gen")) g_gen = 1;       /* kept for scripts: generation is default */
+        if (strstr(cmd, "--nogen") || strstr(cmd, "--1to1")) g_gen = 0;   /* one present per source frame */
         if (strstr(cmd, "--vsync")) g_tear = 0;   /* opt back into Present(sync interval) */
         /*
          * WHICH CLOCK DRIVES US -- MEASURED, AND THE ANSWER IS "NOT OURS".
@@ -3380,13 +3553,26 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                             WaitForSingleObjectEx(g_latWait, 200, TRUE);
 
                         double age = (qpc_now() - g_bufT[ri]) * 1000.0;
+                        /* TEMP SEGMENT TRACE (gen work): where does the wall time go? */
+                        LARGE_INTEGER _lt0, _lt1;
+                        QueryPerformanceCounter(&_lt0);
                         /* Guard the very first frames: g_bufT can still be 0
                            there, which yields an absurd 7e8 ms and poisons the
                            percentiles. */
                         g_lastAge = (age > 0.0 && age < 1000.0) ? age : 0.0;
                         LONG k = (InterlockedIncrement(&g_latN) - 1) & (LAT_N - 1);
                         g_lat[k] = age;
-                        RenderFrame(g_bufs[ri]);
+                        RenderFrame(g_bufs[ri], g_bufT[ri]);
+                        {
+                            static int _tr = 0;
+                            QueryPerformanceCounter(&_lt1);
+                            LARGE_INTEGER _fq; QueryPerformanceFrequency(&_fq);
+                            if (g_vk_gen && _tr < 20) {
+                                _tr++;
+                                fprintf(stderr, "loop[%d]: render %.2fms age %.1fms\n", _tr,
+                                        (double)(_lt1.QuadPart - _lt0.QuadPart) * 1000.0 / (double)_fq.QuadPart, age);
+                            }
+                        }
                         InterlockedIncrement(&g_renFrames);
                     } else if (!g_repeat) {
                         InterlockedIncrement(&g_dupRenders);
@@ -3552,7 +3738,18 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                          * deadline and fire immediately. That is exactly the
                          * 1.190 ms mean this fixes.
                          */
-                        if (we_own_clock && do_present)
+                        /*
+                         * GEN MODE OWNS THE CLOCK.
+                         *
+                         * With frame generation the module presents more than once per
+                         * source frame, so a grid that advances one slot per loop iteration
+                         * desynchronises from the real presents: measured, the loop
+                         * stretched to 114 ms between frames (8.7 fps) because the grid was
+                         * waiting for presents it no longer made. The generated presents
+                         * are their own pacing -- the swapchain queue will not run ahead of
+                         * the panel -- so the app's grid stands down.
+                         */
+                        if (we_own_clock && do_present && !g_vk_gen)
                             wait_until_pres();
 
                         HRESULT pr = S_OK;
