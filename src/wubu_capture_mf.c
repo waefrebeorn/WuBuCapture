@@ -893,6 +893,22 @@ static void query_display_res(UINT *w, UINT *h) {
  */
 static void RenderFrame(uint8_t *yuy2, double srcTimeMsMs) {
     /*
+     * The presenter thread gets the same treatment as the capture thread: "Games" is
+     * MMCSS's low-latency class, and it keeps this thread on a core instead of letting
+     * it be preempted mid-present (which shows up as a 2-refresh hold, not as a drop).
+     */
+    {
+        static int mmOnce = 0;
+        if (!mmOnce) {
+            mmOnce = 1;
+            DWORD mi = 0;
+            HANDLE mh = AvSetMmThreadCharacteristicsA("Playback", &mi);
+            if (!mh) mh = AvSetMmThreadCharacteristicsA("Games", &mi);
+            fprintf(stderr, "mmcss: presenter thread %s\n",
+                    mh ? "registered (Playback)" : "NOT registered");
+        }
+    }
+    /*
      * VULKAN PATH. Uploads, decodes and PRESENTS in one call, so the D3D11
      * present site below must be skipped (it is guarded on g_vkctx).
      * Created lazily: the window handle is valid by the time the first frame
@@ -922,6 +938,16 @@ static void RenderFrame(uint8_t *yuy2, double srcTimeMsMs) {
                 }
             }
             g_vkctx = wubu_vk_create((void *)g_hwnd, CAP_W, CAP_H, g_fitMode, ve, (int)sizeof(ve));
+            /*
+             * The presenter paces on the panel's TRUE period. Nominal 16.6667 ms is
+             * 0.1% fast of this panel's 16.6845 ms, and 0.1% of 60 fps is a stutter
+             * every ~16 s even before the card's own 61.1 Hz median is considered.
+             */
+            if (g_vkctx) {
+                double ph = (g_panelHzTrue > 1.0) ? (1000.0 / g_panelHzTrue) : 0.0;
+                if (ph > 0.0) wubu_vk_set_panel_ms(g_vkctx, ph);
+                else fprintf(stderr, "vk: no true panel rate; presenter will not pace\n");
+            }
             if (!g_vkctx) { fprintf(stderr, "vk: create failed: %s -- staying on D3D11\n", ve); g_vk = 0; }
             else {
                 if (g_gen && wubu_vk_get_gen(g_vkctx)) g_vk_gen = 1;
@@ -1588,6 +1614,7 @@ static wubu_sc *g_sc = NULL;
 /* Timestamp of when each triple-buffer slot was filled by the capture thread,
    so the render thread can measure how old the frame it is drawing actually is. */
 static double g_bufT[3];
+static int    g_stampLog;   /* WUBU_STAMP_LOG=1 -> dump capture arrival stamps */
 /* Raw (system clock at read) - (sample's own capture time), in ms, and its
    running min/max. The epoch may be offset; the SPREAD is what is real. */
 static double g_bufMf[3];
@@ -1888,7 +1915,33 @@ static void TickTitle(void) {
         }
     }
 
+/*
+ * MMCSS: ask Windows' multimedia scheduler for a real-time-ish class for these threads.
+ *
+ * Measured capture arrivals average 59.961 fps against a 59.936 Hz panel -- a 0.04%
+ * difference, so the rate is right -- but the GAPS swing 3.95 .. 33.96 ms (sd 2.80 ms).
+ * Steady-state jitter of that size does not come from the card, which clocks its output
+ * off its own crystal; it comes from these threads sharing the CPU with everything else
+ * on a 2080 SUPER box that is also doing OBS and desktop work. AvSetMmThreadCharacteristics
+ * is the documented way to stop that: the "Capture" task gives low-latency, high-priority
+ * scheduling with a guaranteed share, and "Games" does the same for the presenter.
+ *
+ * If the jitter is ours this collapses it and 60 fps looks like 60 fps at ~2 ms latency,
+ * with no buffer and no synthesised frames. If it does not move, the jitter is upstream
+ * (card/USB/Media Foundation) and buffering becomes the only option left.
+ */
+static void mmcss_join(const char *task, DWORD *taskIdx, HANDLE *hMM) {
+    *taskIdx = 0; *hMM = NULL;
+    if (!task) return;
+    *hMM = AvSetMmThreadCharacteristicsA(task, taskIdx);
+}
+static void mmcss_leave(HANDLE hMM) { if (hMM) AvRevertMmThreadCharacteristics(hMM); }
+
 static DWORD WINAPI CaptureThread(void *arg) {
+    DWORD mmIdx = 0; HANDLE hMM = NULL;
+    mmcss_join("Capture", &mmIdx, &hMM);
+    fprintf(stderr, "mmcss: capture thread %s (task index %lu)\n",
+            hMM ? "registered as Capture" : "NOT registered", (unsigned long)mmIdx);
     (void)arg;
     while (g_running) {
         DWORD si, fl; LONGLONG ts; IMFSample *sp = NULL;
@@ -2728,6 +2781,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
         if (strstr(cmd, "--vk")) g_vk = 1;         /* Vulkan decode+scale+present (default) */
         if (strstr(cmd, "--d3d11")) g_vk = 0;      /* escape hatch: old D3D11 renderer */
         if (strstr(cmd, "--demo")) g_demo = 1;     /* start with the F1 store-TV demo on */
+        if (getenv("WUBU_STAMP_LOG")) g_stampLog = 1;
         if (strstr(cmd, "--gen")) g_gen = 1;                  /* opt in: TV demo / film */
         if (strstr(cmd, "--nogen") || strstr(cmd, "--1to1")) g_gen = 0;   /* one present per source frame (default) */
         if (strstr(cmd, "--vsync")) g_tear = 0;   /* opt back into Present(sync interval) */
@@ -3575,7 +3629,28 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                         LONG k = (InterlockedIncrement(&g_latN) - 1) & (LAT_N - 1);
                         g_lat[k] = age;
                         /* g_bufT holds QPC SECONDS; wubu_vk_frame's contract is ms. */
+                        /*
+                         * Is the bursty arrival the card, or us?
+                         *
+                         * This loop runs on the CAPTURE thread and calls RenderFrame
+                         * synchronously, so Media Foundation cannot hand over frame N+1
+                         * until our GPU work for frame N is done. If render time is the
+                         * jitter, this log shows gaps that track renderMs; if the card is
+                         * uneven, gaps stay bursty while renderMs stays small and flat.
+                         */
+                        double tR0 = qpc_now();
                         RenderFrame(g_bufs[ri], g_bufT[ri] * 1000.0);
+                        if (g_stampLog) {
+                            static FILE *sf = NULL;
+                            static double lastStamp, lastGap;
+                            if (!sf) { sf = fopen("build/runs/stamps.csv", "w");
+                                       if (sf) fprintf(sf, "stamp,gap,renderMs\n"); }
+                            double st = g_bufT[ri] * 1000.0;
+                            lastGap = (lastStamp > 0.0) ? st - lastStamp : 0.0;
+                            lastStamp = st;
+                            if (sf) { fprintf(sf, "%.4f,%.4f,%.4f\n",
+                                              st, lastGap, (qpc_now() - tR0) * 1000.0); fflush(sf); }
+                        }
                         {
                             static int _tr = 0;
                             QueryPerformanceCounter(&_lt1);

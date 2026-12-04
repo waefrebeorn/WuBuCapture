@@ -104,6 +104,16 @@ int  wubu_vk_get_demo(const wubu_vk *c);
  */
 void wubu_vk_set_gen(wubu_vk *c, int on, double outHz);
 int  wubu_vk_get_gen(const wubu_vk *c);
+/*
+ * Hand the presenter the panel's TRUE period (from the EDID rational rate, e.g.
+ * 59936/1000 -> 16.6845 ms), not the nominal 16.6667 ms.
+ *
+ * The capture card delivers at a median 16.357 ms (61.1 Hz) while this panel scans
+ * every 16.6845 ms, so ~2% of frames have no refresh to land in. Without a grid they
+ * pile up and are dropped in clumps, which is the sub-second stutter that makes
+ * smooth-looking telemetry feel like 24-35 fps.
+ */
+void wubu_vk_set_panel_ms(wubu_vk *c, double panelMs);
 unsigned long long wubu_vk_presents(const wubu_vk *c);
 void wubu_vk_gen_stats(const wubu_vk *c, double *srcHz, double *ratio);
 const char *wubu_vk_present_mode(const wubu_vk *c);

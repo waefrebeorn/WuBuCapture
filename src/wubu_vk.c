@@ -166,6 +166,10 @@ struct wubu_vk {
     unsigned long long capN, capBlack;                /* presented-images sampled / black */
     double aLast;                                     /* previous presented phase */
     double aStepSum, aStepSum2; int aStepN;           /* uniformity of phase advance */
+    double             panelMs;       /* TRUE panel period: 16.6845, not 16.6667 */
+    double             nextTick;      /* presentation grid, ms on the QPC clock */
+    double             lastPres, credit;   /* token bucket for even drops */
+    unsigned long long dropSurplus, presentedGate;
     int                genCap;         /* max presents per source frame for this ratio */
     VkPresentModeKHR   wantMode;
     VkCommandBuffer    cmdGen[MAX_FRAMES_IN_FLIGHT];
@@ -365,6 +369,8 @@ static VkShaderModule mkshader(wubu_vk *c, const uint32_t *code, size_t bytes) {
  * nominal 60/100, so a 59.3 Hz console stream on a 99.982 Hz panel still lands an
  * average of exactly one frame per refresh instead of drifting into beats.
  */
+static int grid_wait(wubu_vk *c);   /* presentation grid; defined with the panel setter */
+
 static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
                      double srcTimeMsMs);
 
@@ -1550,6 +1556,19 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     if (!c) return 1;
     if (!c->swap) return 2;
     if (c->genOn && c->outHz > 1.0) return frame_gen(c, yuy2, pitch, fitMode, outPresentMs, srcTimeMsMs);
+    /*
+     * NO GRID HERE. The render loop already waits on the swapchain's frame-retire
+     * object (g_latWait) before calling in, which is the DXGI 1.3 pattern and is
+     * itself a vblank pacer. Adding a second grid on top measured as latency 24.6 ms
+     * against 1.6 ms before -- a full extra refresh, for a p95 gap that did not improve
+     * (18.0 -> 17.7). The jitter is upstream of presentation, in capture arrival, so
+     * that is where it has to be attacked.
+     */
+    /*
+     * Drop surplus frames evenly (source 61.24 fps, panel 59.936 Hz). Returns 0 with no
+     * GPU work spent; see grid_wait. No sleep and no hold, so latency is unchanged.
+     */
+    if (!grid_wait(c)) { if (outPresentMs) *outPresentMs = 0.0; return 0; }
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
 
@@ -2062,6 +2081,13 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     c->frame = (c->frame + 1) % MAX_FRAMES_IN_FLIGHT;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) return 1;
     if (r != VK_SUCCESS) { seterr(c, "vkQueuePresentKHR", (int)r); return 2; }
+    c->presents++;
+    if ((c->presents % 120) == 0)
+        fprintf(stderr, "dir: presented %llu  surplus-dropped %llu  (%.1f%% dropped)\n",
+                c->presentedGate, c->dropSurplus,
+                (c->presentedGate + c->dropSurplus)
+                    ? 100.0 * (double)c->dropSurplus / (double)(c->presentedGate + c->dropSurplus)
+                    : 0.0);
     return 0;
 }
 
@@ -2781,6 +2807,12 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
         vkWaitForFences(c->dev, 1, &c->fence[c->frame], VK_TRUE, 100000000ULL);
         vkResetFences(c->dev, 1, &c->fence[c->frame]);
         c->presents++;
+        if ((c->presents % 120) == 0)
+            fprintf(stderr, "pace: presented %llu  surplus-dropped %llu  (%.1f%% of arrivals)\n",
+                    c->presentedGate, c->dropSurplus,
+                    (c->presentedGate + c->dropSurplus)
+                        ? 100.0 * (double)c->dropSurplus / (double)(c->presentedGate + c->dropSurplus)
+                        : 0.0);
 
         /* did we just hand the compositor a black image? */
         if (c->capPtr[c->frame]) {
@@ -2900,6 +2932,61 @@ void wubu_vk_set_gen(wubu_vk *c, int on, double outHz) {
 }
 
 int wubu_vk_get_gen(const wubu_vk *c) { return c ? c->genOn : 0; }
+
+void wubu_vk_set_panel_ms(wubu_vk *c, double panelMs) {
+    if (!c) return;
+    if (panelMs < 4.0 || panelMs > 40.0) return;   /* 250 Hz .. 25 Hz sanity */
+    c->panelMs = panelMs;
+    c->nextTick = 0.0;
+}
+
+/*
+ * PRESENTATION GRID.
+ *
+ * The panel does not scan on a round grid: 16.6845 ms per refresh. The card's MEDIAN
+ * arrival is 16.357 ms (61.1 Hz), so ~2% of frames have no refresh to land in, and
+ * present-on-arrival puts the rest wherever the capture thread happened to wake. The
+ * surplus then piles up and is discarded in clumps -- the sub-second stutter that makes
+ * 60 on every counter feel like 24-35 fps.
+ *
+ * 1 = this frame takes the next tick. 0 = it arrived so soon after the last present
+ * that a newer frame will beat it to the tick anyway; dropping it here costs one
+ * comparison instead of a decode and a blit, and spreads drops evenly instead of
+ * clumping them.
+ */
+static int grid_wait(wubu_vk *c) {
+    if (c->panelMs <= 0.0) return 1;
+    LARGE_INTEGER f, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q);
+    double now = (double)q.QuadPart * 1000.0 / (double)f.QuadPart;
+
+    /*
+     * TOKEN BUCKET, NOT A SCHEDULE. No sleeping, no holding, no added latency.
+     *
+     * MMCSS cut arrival jitter to sd 1.23 ms and made the true rate visible: 61.24 fps
+     * from the card into a 59.936 Hz panel. 1.3 frames per second therefore have no
+     * refresh to land in. Left to MAILBOX those are discarded whenever a second frame
+     * beats the vblank, which happens in clumps -- visible judder.
+     *
+     * So: earn one panel period of credit per millisecond of real time, spend one
+     * period per present. Frames that arrive with no credit are dropped HERE, for one
+     * comparison instead of a decode and a blit, and the drops come out evenly spaced
+     * (one every ~47 frames at this rate). Holding instead of dropping would add a
+     * refresh of latency and measured 24 ms -- the wrong trade, and already rejected.
+     */
+    if (c->lastPres <= 0.0) { c->lastPres = now; c->credit = 0.0; return 1; }
+
+    double el = now - c->lastPres;
+    c->lastPres = now;
+    if (el < 0.0) el = 0.0;
+    if (el > 3.0 * c->panelMs) el = 3.0 * c->panelMs;   /* after a stall, do not burst */
+    c->credit += el;
+
+    if (c->credit < c->panelMs) { c->dropSurplus++; return 0; }
+    c->credit -= c->panelMs;
+    if (c->credit > c->panelMs) c->credit = c->panelMs;
+    c->presentedGate++;
+    return 1;
+}
 
 /* Output frames presented so far -- the honest measure of frame generation:
    source frames arriving is the app's fps, this is what the panel receives. */
