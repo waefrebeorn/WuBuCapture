@@ -1684,7 +1684,10 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
         LARGE_INTEGER qn;
         QueryPerformanceCounter(&qn);
         wubu_cad_result cr;
-        wubu_cad_frame(c->cad, maxd, meand, (double)qn.QuadPart / (double)f.QuadPart, &cr);
+        /* Identity is known exactly (the capture thread hashed the frame), so the
+           cadence is told rather than asked. This keeps a 60 fps source at period 1
+           and stops the F1 chain holding real frames to interpolate. */
+        wubu_cad_frame_id(c->cad, c->srcDup, (double)qn.QuadPart / (double)f.QuadPart, &cr);
         c->content.isNew        = cr.isNew;
         c->content.period       = cr.period;
         c->content.held         = cr.held;
@@ -2231,7 +2234,7 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
         double meand = nblocks ? ((double)st[1] / 256.0) / (double)nblocks : 0.0;
         QueryPerformanceCounter(&qn);
         wubu_cad_result cr;
-        wubu_cad_frame(c->cad, maxd, meand, (double)qn.QuadPart / (double)freq.QuadPart, &cr);
+        wubu_cad_frame_id(c->cad, c->srcDup, (double)qn.QuadPart / (double)freq.QuadPart, &cr);
         c->content.isNew         = cr.isNew;
         c->content.period        = cr.period;
         c->content.held          = cr.held;

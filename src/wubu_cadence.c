@@ -150,6 +150,44 @@ static double content_rate(const wubu_cadence *c) {
     return (double)(c->nTimes - 1) / span;
 }
 
+/*
+ * EXACT IDENTITY OVERRIDES EVERY HEURISTIC HERE.
+ *
+ * The capture thread hashes each incoming frame, so "is this a new picture, or did
+ * the card repeat the one before it?" is not something to estimate from block
+ * differences -- it is known, byte for byte. The estimator below is kept for paths
+ * that have no hash, but when identity is available it wins: a 60 fps stream then
+ * reports period 1 (all new) instead of being fitted to a phantom 2-frame rhythm,
+ * and the F1 TV chain stops holding real frames to interpolate between two frames
+ * that were never a repeat.
+ */
+void wubu_cad_frame_id(wubu_cadence *c, int isDuplicate, double now_s, wubu_cad_result *out) {
+    if (!c || !out) return;
+
+    int isNew = isDuplicate ? 0 : 1;
+    c->held = 0;
+    c->line = 0.0;
+
+    if (isNew) note_new_frame(c, now_s);
+
+    if (c->nCalls == RHYTHM_N) {
+        memmove(c->calls, c->calls + 1, RHYTHM_N - 1);
+        c->calls[RHYTHM_N - 1] = (unsigned char)(isNew ? 1 : 0);
+    } else {
+        c->calls[c->nCalls++] = (unsigned char)(isNew ? 1 : 0);
+    }
+    update_rhythm(c);
+
+    out->isNew     = isNew;
+    out->period    = c->period;
+    out->held      = 0;
+    out->contentHz = content_rate(c);
+    out->line      = 0.0;
+
+    c->lastIsNew = (unsigned char)(isNew ? 1 : 0);
+    c->haveLast  = 1;
+}
+
 void wubu_cad_frame(wubu_cadence *c, double maxBlockDiff, double meanBlockDiff,
                     double now_s, wubu_cad_result *out) {
     if (!c || !out) return;

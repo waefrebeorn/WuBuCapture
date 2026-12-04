@@ -40,6 +40,11 @@ void          wubu_cad_destroy(wubu_cadence *c);
 void wubu_cad_frame(wubu_cadence *c, double maxBlockDiff, double meanBlockDiff,
                     double now_s, wubu_cad_result *out);
 
+/* Same, but told the truth instead of estimating it: isDuplicate comes from the
+   capture thread's byte hash of the frame. See wubu_cadence.c. */
+void wubu_cad_frame_id(wubu_cadence *c, int isDuplicate, double now_s,
+                       wubu_cad_result *out);
+
 /* Forget the cadence (scene change, mode switch, stream restart). */
 void wubu_cad_reset(wubu_cadence *c);
 
