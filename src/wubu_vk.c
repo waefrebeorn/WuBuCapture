@@ -41,6 +41,16 @@
 #include <vulkan/vulkan.h>
 
 #define MAX_FRAMES_IN_FLIGHT 2
+/*
+ * Frame generation presents MORE THAN ONE image per wubu_vk_frame() call (typically
+ * 2 of every 3 calls at 60 -> 100 Hz), and each present needs its own acquire and
+ * render semaphore. Reusing one pair across slots means slot 2 signals a semaphore
+ * whose wait from slot 1 has not been consumed yet -- undefined per the Vulkan spec,
+ * and drivers resolve it by dropping the wait, so the swapchain image is presented
+ * before its rendering has landed. That is the black flash: it hit every frame whose
+ * slot count was 2, which is ~39% of frames, always, not just in fullscreen.
+ */
+#define WUBU_MAX_SLOTS 8
 
 struct wubu_vk {
     VkInstance        instance;
@@ -85,6 +95,8 @@ struct wubu_vk {
 
     VkSemaphore       semAcquire[MAX_FRAMES_IN_FLIGHT];
     VkSemaphore       semRender[MAX_FRAMES_IN_FLIGHT];
+    VkSemaphore       semAcq2[MAX_FRAMES_IN_FLIGHT][WUBU_MAX_SLOTS];   /* one pair per presented slot */
+    VkSemaphore       semRen2[MAX_FRAMES_IN_FLIGHT][WUBU_MAX_SLOTS];
     VkFence           fence[MAX_FRAMES_IN_FLIGHT];
     uint32_t          frame;
     uint32_t          lastImage;
@@ -112,7 +124,7 @@ struct wubu_vk {
     VkPipelineLayout   tvLayout;
     VkPipeline         tvPipe;
     VkPipeline         mcfiPipe;       /* block-matching interpolation into pending */
-    VkImageLayout      pendLayout;
+    VkImageLayout      pendLayout, demoLayout;
     int                mcfiOff;        /* WUBU_MCFI=0: A/B the interpolator off */     /* pending's current layout; a wrong oldLayout stalls the driver */
     int                demoOn;
     float              tvSharpen, tvSat;
@@ -1317,6 +1329,12 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
                 vkCreateFence(c->dev, &fci, NULL, &c->fence[i]) != VK_SUCCESS) {
                 seterr(c, "semaphore/fence create", 0); goto fail;
             }
+            for (int k = 0; k < WUBU_MAX_SLOTS; k++) {
+                if (vkCreateSemaphore(c->dev, &smi, NULL, &c->semAcq2[i][k]) != VK_SUCCESS ||
+                    vkCreateSemaphore(c->dev, &smi, NULL, &c->semRen2[i][k]) != VK_SUCCESS) {
+                    seterr(c, "per-slot semaphore create", 0); goto fail;
+                }
+            }
         }
     }
 
@@ -1348,6 +1366,10 @@ void wubu_vk_destroy(wubu_vk *c) {
         for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
             if (c->semAcquire[i]) vkDestroySemaphore(c->dev, c->semAcquire[i], NULL);
             if (c->semRender[i])  vkDestroySemaphore(c->dev, c->semRender[i], NULL);
+            for (int k = 0; k < WUBU_MAX_SLOTS; k++) {
+                if (c->semAcq2[i][k]) vkDestroySemaphore(c->dev, c->semAcq2[i][k], NULL);
+                if (c->semRen2[i][k]) vkDestroySemaphore(c->dev, c->semRen2[i][k], NULL);
+            }
             if (c->fence[i])      vkDestroyFence(c->dev, c->fence[i], NULL);
         }
         if (c->cmdPool) vkDestroyCommandPool(c->dev, c->cmdPool, NULL);
@@ -2334,8 +2356,11 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
         uint32_t img = 0;
         LARGE_INTEGER q0, q1, q2, q3;
         QueryPerformanceCounter(&q0);
+        if (slots > WUBU_MAX_SLOTS) slots = WUBU_MAX_SLOTS;
+        VkSemaphore acqSem = c->semAcq2[c->frame][sl];
+        VkSemaphore renSem = c->semRen2[c->frame][sl];
         r = vkAcquireNextImageKHR(c->dev, c->swap, 1000000000ULL,
-                                  c->semAcquire[c->frame], VK_NULL_HANDLE, &img);
+                                  acqSem, VK_NULL_HANDLE, &img);
         QueryPerformanceCounter(&q1);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) return 1;
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { seterr(c, "vkAcquireNextImageKHR(gen)", (int)r); return 2; }
@@ -2350,9 +2375,16 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
             VkImageMemoryBarrier ib;
             memset(&ib, 0, sizeof(ib));
             ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            /*
+             * Track the layout instead of claiming UNDEFINED. The blit left this
+             * image SHADER_READ_ONLY at the end of the previous frame; telling the
+             * driver to discard it, with no read recorded in srcAccessMask, is a
+             * write racing that blit -- the black flashes.
+             */
+            ib.oldLayout = c->demoLayout ? c->demoLayout : VK_IMAGE_LAYOUT_UNDEFINED;
             ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
             ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
             ib.image = c->demoImg;
             ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             ib.subresourceRange.levelCount = 1;
@@ -2395,7 +2427,15 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
             pb.subresourceRange.levelCount = 1;
             pb.subresourceRange.layerCount = 1;
             pb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            /*
+             * srcAccessMask must name the read the tv pass performed last frame.
+             * Leaving it 0 (write-after-read with no declared read) lets the mcfi
+             * dispatch overwrite pending while the previous frame's compute pass is
+             * still sampling it -- which shows up as a black or torn flash, not as
+             * a validation error, because both are shader stages on one queue.
+             */
+            pb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &pb);
 
             float mp2[8];
@@ -2440,6 +2480,7 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
             ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+            c->demoLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
 
         VkRenderPassBeginInfo rbi;
@@ -2526,12 +2567,12 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
         memset(&si, 0, sizeof(si));
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &c->semAcquire[c->frame];
+        si.pWaitSemaphores = &acqSem;
         si.pWaitDstStageMask = &waitStage;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &g;
         si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &c->semRender[c->frame];
+        si.pSignalSemaphores = &renSem;
         r = vkQueueSubmit(c->queue, 1, &si, c->fence[c->frame]);
         if (r != VK_SUCCESS) { seterr(c, "vkQueueSubmit(gen slot)", (int)r); return 2; }
 
@@ -2539,7 +2580,7 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
         memset(&pi, 0, sizeof(pi));
         pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &c->semRender[c->frame];
+        pi.pWaitSemaphores = &renSem;
         pi.swapchainCount = 1;
         pi.pSwapchains = &c->swap;
         pi.pImageIndices = &img;
