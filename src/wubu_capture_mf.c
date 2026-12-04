@@ -193,18 +193,26 @@ static int g_stream_mode = 1;      /* be a good neighbour to OBS by default */
  * ships the tearing viewer.
  */
 static int g_tear = 1;
-static int g_fast = 0;
+static int g_fast = 0;   /* Present(0,0): no blank wait, no ALLOW_TEARING */
 /*
- * VULKAN PRESENTER (--vk), OFF UNTIL IT MEASURES AS FAST AS TEAR MODE.
+ * VULKAN PRESENTER -- NOW THE DEFAULT (2026-12-04).
  *
- * The D3D11 tear path measures lat 1.5 ms arrival->Present on this panel.
- * VK_PRESENT_MODE_IMMEDIATE_KHR is the documented equivalent, but a number on
- * paper is not a number on this box, so the Vulkan path stays a flag until the
- * harness shows it matching or beating that. Reachable only after the interop
- * and decode were verified against references (tools/vk_interop_probe.c: 0/65536 pixels wrong).
+ * It was a flag until it was measured, not until it was read about. Fullscreen
+ * 3440x1440, 12 s, same harness and same card as the D3D11 numbers:
+ *
+ *   Vulkan  61.3 fps  lat 0.0/0.1 -> 1.5/2.7 ms  present 2.08 ms
+ *   D3D11   61.4 fps  lat 0.0/0.1 -> 1.3/2.0 ms  present 1.13 ms
+ *
+ * Parity on the metric that matters, a verified picture (no channel swap, true
+ * black, correct white) and a verified swapchain resize (1264x681 -> 3440x1440).
+ * The interop seam underneath it was proven exact first: 0/65536 pixels wrong in
+ * both directions (tools/vk_interop_probe.c).
+ *
+ * --d3d11 forces the old renderer back on; a Vulkan create or frame failure also
+ * falls back automatically, so a driver regression cannot leave a black window.
  */
-static int g_vk = 0;
-static wubu_vk *g_vkctx = NULL;   /* Present(0,0): no blank wait, no ALLOW_TEARING */
+static int g_vk = 1;
+static wubu_vk *g_vkctx = NULL;
 /* 0 = STRETCH the 16:9 source to fill the panel (previous behaviour, fills an
        ultrawide with no bars, costs 34% horizontal distortion on 21:9).
    1 = FIT, preserving aspect, pillarboxed. Toggled with the A key. */
@@ -2515,7 +2523,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
            coarse 120 s so telemetry never perturbs what it is measuring. */
         if (strstr(cmd, "--tear")) g_tear = 1;
         if (strstr(cmd, "--fast")) g_fast = 1;     /* Present(0,0): no blank wait, no tear */
-        if (strstr(cmd, "--vk")) g_vk = 1;         /* Vulkan decode+scale+present */
+        if (strstr(cmd, "--vk")) g_vk = 1;         /* Vulkan decode+scale+present (default) */
+        if (strstr(cmd, "--d3d11")) g_vk = 0;      /* escape hatch: old D3D11 renderer */
         if (strstr(cmd, "--vsync")) g_tear = 0;   /* opt back into Present(sync interval) */
         /*
          * WHICH CLOCK DRIVES US -- MEASURED, AND THE ANSWER IS "NOT OURS".

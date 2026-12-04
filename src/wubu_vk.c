@@ -713,8 +713,12 @@ int wubu_vk_resize(wubu_vk *c, int width, int height) {
     uint32_t h = (caps.currentExtent.height != UINT32_MAX) ? caps.currentExtent.height : (uint32_t)height;
     if (w == c->extent.width && h == c->extent.height) return 0;
     vkDeviceWaitIdle(c->dev);
+    uint32_t ow = c->extent.width, oh = c->extent.height;
     destroy_swapchain(c);
-    return make_swapchain(c, (int)w, (int)h);
+    int rc = make_swapchain(c, (int)w, (int)h);
+    printf("vk: swapchain %ux%u -> %ux%u (requested %dx%d) rc=%d\n",
+           ow, oh, c->extent.width, c->extent.height, width, height, rc);
+    return rc;
 }
 
 int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs) {
