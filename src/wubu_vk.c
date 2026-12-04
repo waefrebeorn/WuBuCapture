@@ -460,12 +460,9 @@ static int make_swapchain(wubu_vk *c, int w, int h) {
          * refresh means nothing is ever replaced, so this is tear-free AND free of
          * the stall that FIFO imposes.
          */
+        /* Same rule as below: IMMEDIATE, never MAILBOX (rejected on sight). */
         c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-        if (c->presentMode != VK_PRESENT_MODE_MAILBOX_KHR) {
-            c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
-            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_FIFO_KHR) c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        }
+        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
     } else {
         /*
          * MAILBOX FIRST, and measured rather than assumed. One present per captured
@@ -497,11 +494,18 @@ static int make_swapchain(wubu_vk *c, int w, int h) {
          * F2 cycles MAILBOX -> FIFO -> IMMEDIATE live for anyone who would rather have
          * the immediate flip and accept the tear; the title bar shows IMM / MBX / FIFO.
          */
+        /*
+         * MAILBOX IS OUT. It was the "safe" choice on paper -- cannot tear, never blocks
+         * -- but on the glass it holds each image until a scan collects it, which reads
+         * as lag, and the owner rejected it on sight. Kept reachable only through
+         * WUBU_PRESENT=mailbox for measurement; never chosen automatically, never in the
+         * F2 rotation.
+         *
+         * So: IMMEDIATE (what he judged best, lowest latency) with FIFO as the fallback
+         * when a driver does not offer immediate.
+         */
         c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-        if (c->presentMode != VK_PRESENT_MODE_MAILBOX_KHR) {
-            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        }
+        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
     }
     /*
      * A live override from the keyboard (wubu_vk_cycle_present) wins over the automatic
@@ -640,8 +644,9 @@ const char *wubu_vk_present_name(const wubu_vk *c) {
  */
 void wubu_vk_cycle_present(wubu_vk *c) {
     if (!c || !c->dev) return;
-    if (c->forcePresent < 0) c->forcePresent = (c->presentMode == VK_PRESENT_MODE_MAILBOX_KHR) ? 2 : 0;
-    else c->forcePresent = (c->forcePresent + 1) % 3;
+    /* MAILBOX is excluded: rejected on sight, so the rotation is IMM <-> FIFO only. */
+    if (c->forcePresent < 0 || c->forcePresent == 1) c->forcePresent = 0;   /* -> IMMEDIATE */
+    else c->forcePresent = (c->forcePresent == 0) ? 2 : 0;                  /* IMM -> FIFO -> IMM */
     vkDeviceWaitIdle(c->dev);
     uint32_t w = c->extent.width ? c->extent.width : (uint32_t)c->srcW;
     uint32_t h = c->extent.height ? c->extent.height : (uint32_t)c->srcH;
