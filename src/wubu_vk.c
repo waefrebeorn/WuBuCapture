@@ -159,6 +159,10 @@ struct wubu_vk {
     double             lastPresT, paceSum, paceSum2, paceMax;
     unsigned long long paceN, paceOn;
     unsigned long long presAll, presBlend;   /* how often an interpolated frame was shown */
+    VkBuffer       capBuf[MAX_FRAMES_IN_FLIGHT];      /* 16x16 RGB of the presented image */
+    VkDeviceMemory capMem[MAX_FRAMES_IN_FLIGHT];
+    void          *capPtr[MAX_FRAMES_IN_FLIGHT];
+    unsigned long long capN, capBlack;                /* presented-images sampled / black */
     int                genCap;         /* max presents per source frame for this ratio */
     VkPresentModeKHR   wantMode;
     VkCommandBuffer    cmdGen[MAX_FRAMES_IN_FLIGHT];
@@ -459,7 +463,9 @@ static int make_swapchain(wubu_vk *c, int w, int h) {
     sc.imageColorSpace = c->colorspace;
     sc.imageExtent = c->extent;
     sc.imageArrayLayers = 1;
-    sc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    /* TRANSFER_SRC so the presenter can sample what it actually hands to the
+       compositor: the black-flash counter reads this back. */
+    sc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     sc.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sc.preTransform = caps.currentTransform;
     sc.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -718,8 +724,17 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
     if (make_image(c, (uint32_t)srcW, (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                    &c->prevRealImg, &c->prevRealMem, &c->prevRealView, VK_IMAGE_ASPECT_COLOR_BIT)) goto fail;
+    /*
+     * pending is the INTERPOLATOR'S OUTPUT (mcfi.comp does imageStore into it), so
+     * it needs STORAGE. It was created TRANSFER_DST | SAMPLED only, which made every
+     * imageStore a write to an image that cannot be a storage target: the write is
+     * discarded, pending stays black, the tv pass passes black through, and the
+     * compositor gets a black image -- one per interpolated slot, i.e. ~39% of all
+     * presents. Measured with the black-present probe: "slot 1/2 img 0 max 0".
+     */
     if (make_image(c, (uint32_t)srcW, (uint32_t)srcH, VK_FORMAT_R8G8B8A8_UNORM,
-                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_STORAGE_BIT,
                    &c->pendingImg, &c->pendingMem, &c->pendingView, VK_IMAGE_ASPECT_COLOR_BIT)) goto fail;
 
     fprintf(stderr, "vk:pre-staging\n");
@@ -823,6 +838,39 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
         vi.subresourceRange.layerCount = 1;
         r = vkCreateImageView(c->dev, &vi, NULL, &c->osdView);
         if (r != VK_SUCCESS) { seterr(c, "vkCreateImageView(osd)", r); goto fail; }
+    }
+
+    /*
+     * BLACK-PRESENT PROBE.
+     *
+     * 16x16 RGB sampled from the centre of the image we are about to present, copied
+     * into host-visible memory in the same command buffer. Reading the swapchain
+     * image is the only way to see what the compositor is actually handed: both
+     * PrintWindow and gdigrab proved unreliable here (stale surfaces, 2.6 fps on a
+     * 4K desktop), and guessing at the cause cost several builds.
+     */
+    {
+        VkBufferCreateInfo bi; memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 16 * 16 * 4;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        for (int k = 0; k < MAX_FRAMES_IN_FLIGHT; k++) {
+            r = vkCreateBuffer(c->dev, &bi, NULL, &c->capBuf[k]);
+            if (r != VK_SUCCESS) { seterr(c, "vkCreateBuffer(cap probe)", r); goto fail; }
+            VkMemoryRequirements mr2; vkGetBufferMemoryRequirements(c->dev, c->capBuf[k], &mr2);
+            uint32_t mt2 = find_mem(c, mr2.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mt2 == UINT32_MAX) { seterr(c, "no host memory for cap probe", 0); goto fail; }
+            VkMemoryAllocateInfo ma2; memset(&ma2, 0, sizeof(ma2));
+            ma2.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ma2.allocationSize = mr2.size; ma2.memoryTypeIndex = mt2;
+            r = vkAllocateMemory(c->dev, &ma2, NULL, &c->capMem[k]);
+            if (r != VK_SUCCESS) { seterr(c, "vkAllocateMemory(cap probe)", r); goto fail; }
+            vkBindBufferMemory(c->dev, c->capBuf[k], c->capMem[k], 0);
+            r = vkMapMemory(c->dev, c->capMem[k], 0, VK_WHOLE_SIZE, 0, &c->capPtr[k]);
+            if (r != VK_SUCCESS) { seterr(c, "vkMapMemory(cap probe)", r); goto fail; }
+        }
     }
 
     /* stats: 16 B, written by the diff compute, copied to host memory once a frame */
@@ -2511,6 +2559,38 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
         vkCmdDraw(g, 3, 1, 0, 0);
         vkCmdEndRenderPass(g);
 
+        /* sample the centre of the image about to be presented */
+        {
+            VkImageMemoryBarrier cb;
+            memset(&cb, 0, sizeof(cb));
+            cb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            cb.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            cb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            cb.srcQueueFamilyIndex = cb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            cb.image = c->images[img];
+            cb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            cb.subresourceRange.levelCount = 1;
+            cb.subresourceRange.layerCount = 1;
+            cb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &cb);
+            VkBufferImageCopy rg;
+            memset(&rg, 0, sizeof(rg));
+            rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            rg.imageSubresource.layerCount = 1;
+            rg.imageOffset.x = (int)c->extent.width / 2 - 8;
+            rg.imageOffset.y = (int)c->extent.height / 2 - 8;
+            rg.imageExtent.width = 16; rg.imageExtent.height = 16; rg.imageExtent.depth = 1;
+            vkCmdCopyImageToBuffer(g, c->images[img], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   c->capBuf[c->frame], 1, &rg);
+            cb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            cb.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            cb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            cb.dstAccessMask = 0;
+            vkCmdPipelineBarrier(g, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &cb);
+        }
+
         /* after the last slot, this real frame becomes the interpolation source */
         if (sl + 1 == slots) {
             VkImageMemoryBarrier tr[2];
@@ -2601,6 +2681,24 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
         vkResetFences(c->dev, 1, &c->fence[c->frame]);
         c->presents++;
 
+        /* did we just hand the compositor a black image? */
+        if (c->capPtr[c->frame]) {
+            const unsigned char *px = (const unsigned char *)c->capPtr[c->frame];
+            int mx = 0;
+            for (int i = 0; i < 16 * 16 * 4; i += 4) {
+                int v = px[i] > px[i + 1] ? px[i] : px[i + 1];
+                if (px[i + 2] > v) v = px[i + 2];
+                if (v > mx) mx = v;
+            }
+            c->capN++;
+            if (mx < 8) {
+                c->capBlack++;
+                if (c->capBlack <= 5 || (c->capBlack % 50) == 0)
+                    fprintf(stderr, "BLACKPRESENT slot %d/%d img %u max %d (black %llu of %llu)\n",
+                            sl + 1, slots, img, mx, c->capBlack, c->capN);
+            }
+        }
+
         if (trace) fprintf(stderr, "gen[%d]: slot %d/%d alpha=%.2f blend=%d img=%u pres=%.2fms rc=%d\n",
                             dbg, sl + 1, slots, alpha, blend, img, ms, (int)r);
         if (sl + 1 == slots) c->prevRealValid = 1;
@@ -2648,14 +2746,14 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
             double panelMs = c->outHz > 1.0 ? 1000.0 / c->outHz : 0.0;
             fprintf(stderr, "gen: src %.2f fps -> presented %.2f fps (ratio %.3f, cap %d) "
                             "srcMeasured %.2f Hz pres %s pace %.2fms sd %.2f max %.2f (on-beat %.0f%%) "
-                            "interp %.0f%% (motion %.3f gate %.3f)\n",
+                            "interp %.0f%% (motion %.3f gate %.3f) blackpres %llu/%llu\n",
                     sfps, pfps, shz > 0.0 ? c->outHz / shz : 0.0, c->genCap, shz,
                     c->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX"
                     : c->presentMode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "IMMEDIATE",
                     mean, sd, c->paceMax,
                     (panelMs > 0.0 && c->paceN) ? 100.0 * (double)c->paceOn / (double)c->paceN : 0.0,
                     c->presAll ? 100.0 * (double)c->presBlend / (double)c->presAll : 0.0,
-                    c->content.maxBlockDiff, c->motionGate);
+                    c->content.maxBlockDiff, c->motionGate, c->capBlack, c->capN);
             lastP = c->presents; lastT = t; srcN = 0;
             c->paceSum = c->paceSum2 = c->paceMax = 0.0; c->paceN = c->paceOn = 0;
             c->presAll = c->presBlend = 0;
