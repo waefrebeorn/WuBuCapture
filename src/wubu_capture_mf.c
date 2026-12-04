@@ -23,6 +23,7 @@
 #include "wubu_panel.h"
 #include "wubu_qdc.h"
 #include "wubu_sc.h"
+#include "wubu_vk.h"
 #include "wubu_stat.h"
 /* IDXGISwapChain2 (frame-latency waitable object). dxgi1_3.h is the header that
    declares the interface and its GUID; libdxguid provides the symbol. */
@@ -192,7 +193,18 @@ static int g_stream_mode = 1;      /* be a good neighbour to OBS by default */
  * ships the tearing viewer.
  */
 static int g_tear = 1;
-static int g_fast = 0;   /* Present(0,0): no blank wait, no ALLOW_TEARING */
+static int g_fast = 0;
+/*
+ * VULKAN PRESENTER (--vk), OFF UNTIL IT MEASURES AS FAST AS TEAR MODE.
+ *
+ * The D3D11 tear path measures lat 1.5 ms arrival->Present on this panel.
+ * VK_PRESENT_MODE_IMMEDIATE_KHR is the documented equivalent, but a number on
+ * paper is not a number on this box, so the Vulkan path stays a flag until the
+ * harness shows it matching or beating that. Reachable only after the interop
+ * and decode were verified against references (tools/vk_interop_probe.c: 0/65536 pixels wrong).
+ */
+static int g_vk = 0;
+static wubu_vk *g_vkctx = NULL;   /* Present(0,0): no blank wait, no ALLOW_TEARING */
 /* 0 = STRETCH the 16:9 source to fill the panel (previous behaviour, fills an
        ultrawide with no bars, costs 34% horizontal distortion on 21:9).
    1 = FIT, preserving aspect, pillarboxed. Toggled with the A key. */
@@ -817,6 +829,28 @@ static void query_display_res(UINT *w, UINT *h) {
 }
 
 static void RenderFrame(uint8_t *yuy2) {
+    /*
+     * VULKAN PATH. Uploads, decodes and PRESENTS in one call, so the D3D11
+     * present site below must be skipped (it is guarded on g_vkctx).
+     * Created lazily: the window handle is valid by the time the first frame
+     * arrives, and a failure here falls back to D3D11 instead of leaving a
+     * black window.
+     */
+    if (g_vk) {
+        if (!g_vkctx) {
+            char ve[256] = {0};
+            g_vkctx = wubu_vk_create((void *)g_hwnd, CAP_W, CAP_H, g_fitMode, ve, (int)sizeof(ve));
+            if (!g_vkctx) { fprintf(stderr, "vk: create failed: %s -- staying on D3D11\n", ve); g_vk = 0; }
+            else printf("vk: %s\n", wubu_vk_note(g_vkctx));
+        }
+        if (g_vkctx) {
+            double pms = 0.0;
+            int vrc = wubu_vk_frame(g_vkctx, yuy2, (int)(CAP_W * 2), g_fitMode, &pms);
+            if (vrc == 1) wubu_vk_resize(g_vkctx, (int)g_bbW, (int)g_bbH);
+            else if (vrc == 2) { fprintf(stderr, "vk: frame failed, falling back to D3D11\n"); wubu_vk_destroy(g_vkctx); g_vkctx = NULL; g_vk = 0; }
+            return;
+        }
+    }
     /*
      * Raw YUY2 -> GPU. ONE UpdateSubresource, zero per-pixel math, zero Map.
      *
@@ -2481,6 +2515,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
            coarse 120 s so telemetry never perturbs what it is measuring. */
         if (strstr(cmd, "--tear")) g_tear = 1;
         if (strstr(cmd, "--fast")) g_fast = 1;     /* Present(0,0): no blank wait, no tear */
+        if (strstr(cmd, "--vk")) g_vk = 1;         /* Vulkan decode+scale+present */
         if (strstr(cmd, "--vsync")) g_tear = 0;   /* opt back into Present(sync interval) */
         /*
          * WHICH CLOCK DRIVES US -- MEASURED, AND THE ANSWER IS "NOT OURS".
@@ -3492,7 +3527,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                             wait_until_pres();
 
                         HRESULT pr = S_OK;
-                        if (do_present) {
+                        /* g_vkctx already presented inside RenderFrame. */
+                        if (do_present && !g_vkctx) {
                             if (g_tear) {
                                 /* TEAR MODE: zero wait, no blank. The lowest latency
                                    the API can give -- and it tears unless the panel

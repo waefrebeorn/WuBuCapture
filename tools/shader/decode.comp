@@ -1,0 +1,43 @@
+#version 450
+/*
+ * Decode packed YUY2 into RGBA, once, at source resolution.
+ *
+ * The source is 1920x1080 YUY2 = 2 bytes/px = 960x1080 of "4 bytes holding
+ * Y0 U Y1 V" when viewed as R8G8B8A8_UNORM, which is exactly how it is uploaded
+ * (one buffer->image copy, no CPU touch).
+ *
+ * The colour maths is deliberately identical to the D3D11 shader that was fixed
+ * today, so the Vulkan path cannot silently produce a different picture:
+ *   - the card delivers TV/limited range bt709 (ffmpeg device probe)
+ *   - so luma is (Y - 16/255) * 255/219, then the LIMITED-range BT.709 matrix
+ *   - chroma is averaged across each 2-pixel group before use
+ * Any divergence here is a bug, not a taste difference.
+ */
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D uPacked;     /* 960 x 1080 R8G8B8A8_UNORM */
+layout(binding = 1, rgba8) uniform image2D uOut;   /* 1920 x 1080 RGBA8        */
+
+void main() {
+    ivec2 d = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 src = imageSize(uOut);
+    if (d.x >= src.x || d.y >= src.y) return;
+
+    int cx = d.x >> 1;
+    vec4 t0 = texelFetch(uPacked, ivec2(cx, d.y), 0);
+    float U = t0.g - 0.501961;   /* Cb */
+    float V = t0.a - 0.501961;   /* Cr */
+    if ((d.x & 1) != 0) {
+        vec4 t1 = texelFetch(uPacked, ivec2(min(cx + 1, (src.x >> 1) - 1), d.y), 0);
+        U = 0.5 * (t0.g + t1.g) - 0.501961;
+        V = 0.5 * (t0.a + t1.a) - 0.501961;
+    }
+    float Y = ((d.x & 1) == 0) ? t0.r : t0.b;
+
+    float Yr = (Y - 0.0627451) * 1.1643836;
+    float R = Yr + 1.792741 * V;
+    float G = Yr - 0.213249 * U - 0.532909 * V;
+    float B = Yr + 2.112402 * U;
+
+    imageStore(uOut, d, vec4(clamp(R, 0.0, 1.0), clamp(G, 0.0, 1.0), clamp(B, 0.0, 1.0), 1.0));
+}
