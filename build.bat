@@ -9,6 +9,7 @@ gcc -O2 -std=c11 -Wall -Isrc -o WuBuCapture.exe ^
   src/wubu_panel.c ^
   src/wubu_qdc.c ^
   src/wubu_rev.c ^
+  src/wubu_sc.c ^
   src/wubu_telem.c ^
   src/wubu_stat.c ^
   src/wubu_mode.c ^

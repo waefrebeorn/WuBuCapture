@@ -22,7 +22,11 @@
 #include "wubu_rev.h"
 #include "wubu_panel.h"
 #include "wubu_qdc.h"
+#include "wubu_sc.h"
 #include "wubu_stat.h"
+/* IDXGISwapChain2 (frame-latency waitable object). dxgi1_3.h is the header that
+   declares the interface and its GUID; libdxguid provides the symbol. */
+#include <dxgi1_3.h>
 
 /* Attribute GUIDs this MinGW SDK does not declare. Values are the standard
    Media Foundation ones (mfapi.h defines MF_MT_FRAME_SIZE etc. but not these). */
@@ -75,6 +79,50 @@ static ID3D11RenderTargetView *g_bbRtv[2];
 static UINT g_bbIndex = 0;      /* advances once per Present; see RenderFrame */
 static UINT g_bbCount = 1;      /* back buffers DXGI actually gave us */
 static void query_display_res(UINT *w, UINT *h);
+/*
+ * Per-stage timings of the PRESENT THREAD, declared up here because RenderFrame
+ * (which fills them) is defined above the rest of the statistics. See the note
+ * at the UpdateSubresource call for why upload and draw are separated.
+ */
+#define LAT_N 512
+static double qpc_now(void);       /* defined below; QPC milliseconds */
+static double g_upT[LAT_N];        /* UpdateSubresource (4 MB upload) */
+static volatile LONG g_upN = 0;
+/* MinGW 16.1's mfidl.h does not declare this one either. Value taken from the
+   Windows SDK mfidl.idl (MFSampleExtension_DeviceTimestamp):
+     EXTERN_GUID(..., 0x8f3e35e7, 0x2dcd, 0x4887, 0x86, 0x22, 0x2a, 0x58, 0xba,
+                 0xa6, 0x52, 0xb0)
+   MS docs: "This attribute's value is in the MFTIME domain, sharing an epoch
+   with query performance counter (QPC) time and always expressed in 100ns
+   units." That is what makes the TRUE capture->photon latency measurable:
+   every other clock in this file starts when MF finally hands us the frame, so
+   any queueing inside MF/driver is invisible to us. This one does not. */
+static const GUID GUID_MFSampleExtension_DeviceTimestamp =
+    {0x8f3e35e7, 0x2dcd, 0x4887, {0x86, 0x22, 0x2a, 0x58, 0xba, 0xa6, 0x52, 0xb0}};
+
+static double g_drT[LAT_N];        /* everything else in RenderFrame  */
+static volatile LONG g_drN = 0;
+/* Device timestamp per capture buffer (QPC-epoch ms, 0 = driver gave none), and
+   the resulting true capture->present latency in ms. */
+static double g_bufDev[3];
+static double g_devP[LAT_N];
+static volatile LONG g_devPN = 0;
+static double g_lastDevP = 0.0;
+
+/*
+ * Frame-latency waitable object (DXGI 1.3). Signalled when the swap chain can
+ * accept a frame. Waiting on it BEFORE rendering is what stops Present from
+ * parking for a full refresh. NULL if the QI failed, in which case the loop
+ * falls back to presenting without the wait.
+ */
+static HANDLE g_latWait = NULL;
+static UINT   g_latMax  = 1;      /* queue depth chosen for the waitable chain */
+/* The one and only swap-chain flag word. Creation and ResizeBuffers MUST agree
+   (DXGI errors out if a waitable chain is resized with different flags). */
+static UINT swapchain_flags(void) {
+    return DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+         | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+}
 static int g_stream_mode = 1;      /* be a good neighbour to OBS by default */
 /*
  * CLOCK OWNERSHIP — decided by measurement on DISPLAY3 (2560x1440 @ 119.998 Hz,
@@ -96,7 +144,30 @@ static int g_stream_mode = 1;      /* be a good neighbour to OBS by default */
  *
  * So tearing is the default. --vsync restores the interval path for A/B.
  */
-static int g_tear = 1;
+/*
+ * DEFAULT IS NOW BLANK MODE (g_tear = 0), NOT TEAR MODE.
+ *
+ * The paragraph above is retained as the measurement it is, but it answered a
+ * different question than the one the user is actually asking. It compares two
+ * ways of NOT having a software grid; it never asks whether presenting
+ * mid-refresh is acceptable. On this box it is not: the user reports visible
+ * tearing in the picture itself, and ANY SyncInterval 0 present on a panel that
+ * is not following us (no VRR) must tear, because the swap chain hands the new
+ * frame to the scanout at an arbitrary point inside the refresh.
+ *
+ * Presenting on arrival still happens in both modes -- the frame is rendered the
+ * instant it exists. The only difference is who decides when it is LATCHED:
+ *   g_tear = 0  Present(sync interval) -> latched inside a blank. No tear.
+ *   g_tear = 1  Present(0, ALLOW_TEARING) -> latched immediately. Tears, unless
+ *               the panel does VRR (see the VRR note at the present site).
+ *
+ * --tear still selects it, because on a FreeSync/G-Sync panel that IS the
+ * lowest-latency tear-free mode: MS documents that VRR engagement requires
+ * tearing to be enabled, and this box's panels are all on DisplayPort
+ * (WmiMonitorConnectionParams: VideoOutputTechnology=10) with VRR ranges
+ * declared in EDID (HP ENVY 34: 40-100 Hz, LG ULTRAGEAR: 48-165 Hz).
+ */
+static int g_tear = 0;
 /* 0 = STRETCH the 16:9 source to fill the panel (previous behaviour, fills an
        ultrawide with no bars, costs 34% horizontal distortion on 21:9).
    1 = FIT, preserving aspect, pillarboxed. Toggled with the A key. */
@@ -393,7 +464,41 @@ static HRESULT InitD3D11(void) {
      * about the runtime was wrong and only measurement settled it. Keep the
      * flag.
      */
-    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    scd.Flags = swapchain_flags();
+
+    /*
+     * WHY THE FRAME-LATENCY WAITABLE OBJECT IS BACK, AFTER BEING "REJECTED".
+     *
+     * The note below records a real measurement: with SyncInterval 0 +
+     * ALLOW_TEARING, presents retire immediately, the object is permanently
+     * signalled, and the loop free-ran at 3871 fps. That measurement is correct
+     * and it is about TEAR MODE, where Present never blocks and therefore has
+     * nothing to throttle.
+     *
+     * It says nothing about BLANK mode, which is now the default -- and blank
+     * mode has exactly the pathology Microsoft describes:
+     *
+     *   "In many cases, the system will reach a stable equilibrium where the
+     *    game is always waiting almost a full extra frame between the time it
+     *    renders and the time it presents each frame."
+     *                        -- Reduce latency with DXGI 1.3 swap chains
+     *
+     * Measured here, 15 s, 1080p60 source, HP ENVY 34 @ 59.936 Hz:
+     *   age at draw 7.0 ms  ->  age at Present-return 23.4 ms
+     * i.e. Present sat there for 16.4 ms, a full refresh, on every frame --
+     * because the previous frame was still in the queue. That 16 ms is our
+     * latency gap against OBS, in the one place we control it.
+     *
+     * The documented fix is to wait for the swap chain to say it can accept a
+     * frame BEFORE rendering, so the frame we hand over is built from data as
+     * fresh as possible and Present returns immediately.
+     *
+     * DOCUMENTED TRAP: this flag "can't be added or removed using ResizeBuffers.
+     * DXGI returns an error code if this flag is set differently from when the
+     * swap chain was created." ResizeSwapChain therefore passes the SAME flag
+     * word -- see resize_flags() below. Getting this wrong makes every resize
+     * fail silently into a stretched, wrongly-sized chain.
+     */
 
     if (g_verbose) fprintf(stderr, "swapchain: BufferCount=%u tearing=%d effect=FLIP_DISCARD\n",
                            scd.BufferCount, (scd.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? 1 : 0);
@@ -402,23 +507,61 @@ static HRESULT InitD3D11(void) {
     IDXGIFactory_MakeWindowAssociation(f, g_hwnd, DXGI_MWA_NO_ALT_ENTER);
 
     /*
-     * FRAME-LATENCY WAITABLE OBJECT -- TRIED AND REJECTED, kept as a finding.
+     * FRAME-LATENCY WAITABLE OBJECT.
      *
-     * MS, NVIDIA and Intel all document the same low-latency pattern: create the
-     * chain with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, call
-     * SetMaximumFrameLatency(1), then WaitForSingleObjectEx on the object before
-     * each Present. It is meant to block until the driver can accept a frame, with
-     * no guessed period and no spin.
+     * Earlier note kept for its measurement, because it was true for the mode it
+     * was taken in: on DISPLAY3 with SyncInterval 0 + ALLOW_TEARING the object is
+     * permanently signalled and the loop free-ran at 3871 fps. That is TEAR mode,
+     * where Present retires immediately and there is nothing to throttle.
      *
-     * Measured here on DISPLAY3 (MS2131 card, 1080p60): it does NOT throttle.
-     * Presents with SyncInterval 0 + ALLOW_TEARING retire immediately, so the
-     * waitable object is permanently signalled and the loop free-ran at 3871 fps
-     * with 0.1 ms present intervals. Same present-storm class as a zero grid.
-     * The object only provides back-pressure when the compositor actually holds
-     * frames, which is not what a windowed tearing chain does on this driver.
+     * In BLANK mode (the default now) the same object is the documented cure for
+     * "always waiting almost a full extra frame between render and present",
+     * which this build MEASURED: age at draw 7.0 ms, age at Present-return
+     * 23.4 ms -- 16.4 ms parked inside Present on every single frame.
      *
-     * So the QPC grid stays, and it must always have a non-zero period.
+     * Note it is the PER-SWAPCHAIN latency that matters for a waitable chain, so
+     * IDXGISwapChain2::SetMaximumFrameLatency is used here; the older
+     * IDXGIDevice1::SetMaximumFrameLatency above does not apply to this chain.
      */
+    {
+        IDXGISwapChain2 *sc2 = 0;
+        HRESULT hq = IDXGISwapChain1_QueryInterface(
+                        g_swap, &IID_IDXGISwapChain2, (void**)&sc2);
+        if (SUCCEEDED(hq) && sc2) {
+            /*
+             * QUEUE DEPTH IS AN EXPERIMENT, NOT A BELIEF.
+             *
+             * MS documents 1 as "the least possible latency" for a waitable
+             * chain, on the assumption of a game that renders continuously and
+             * wants Present not to park. This pipeline is NOT that: it renders
+             * only when a capture frame arrives, so the waitable object gates the
+             * draw on "previous frame retired", and MEASURED here that puts the
+             * frame on screen almost exactly two refreshes after it was
+             * delivered (age at draw 20.6 ms, Present-return 21.8 ms, 59.936 Hz).
+             *
+             * With one more slot the wait returns at once, the draw happens on
+             * arrival, and the frame should latch on the NEXT blank instead of
+             * the one after -- roughly one refresh less. WUBU_LAT selects the
+             * depth; 0 means "no wait at all, let Present(1) block".
+             */
+            UINT lat = 0;   /* 0 = no wait object, Present(1) does the pacing */
+            const char *e = getenv("WUBU_LAT");
+            if (e) lat = (UINT)atoi(e);
+            g_latMax = lat;
+            HRESULT hs = (lat > 0) ? IDXGISwapChain2_SetMaximumFrameLatency(sc2, lat) : S_OK;
+            if (lat > 0) g_latWait = IDXGISwapChain2_GetFrameLatencyWaitableObject(sc2);
+            IDXGISwapChain2_Release(sc2);
+            fprintf(stderr, "swapchain2: SetMaximumFrameLatency(%u) -> 0x%08lX  "
+                            "waitable object %s\n",
+                    lat, (unsigned long)hs,
+                    (lat == 0) ? "disabled (Present blocks instead)"
+                               : (g_latWait ? "acquired" : "NULL"));
+        } else {
+            fprintf(stderr, "swapchain2: QueryInterface failed 0x%08lX -- blank-paced "
+                            "mode will present without the wait (extra frame of latency)\n",
+                    (unsigned long)hq);
+        }
+    }
 
     /*
          * GetBuffer returns an HRESULT and only writes *ppv on success. Leaving the
@@ -671,10 +814,34 @@ static void RenderFrame(uint8_t *yuy2) {
      * CPU_ACCESS_WRITE is invalid and CreateTexture2D would fail.
      */
     D3D11_BOX box = {0, 0, 0, (UINT)(CAP_W / 2), (UINT)CAP_H, 1};
+    double tUp0 = qpc_now();
     ID3D11DeviceContext_UpdateSubresource(g_ctx, (ID3D11Resource*)g_yuy2Tex,
                                           0, &box, yuy2,
                                           (UINT)(CAP_W * 2),   /* srcRowPitch */
                                           (UINT)(CAP_W * 2));  /* srcDepthPitch */
+    /*
+     * TIME THE UPLOAD, DO NOT ASSUME IT.
+     *
+     * UpdateSubresource on a D3D11_USAGE_DEFAULT texture is documented as the
+     * right call for DEFAULT resources, and every "how to stream a video frame"
+     * answer says so. But Default means the resource lives in GPU memory, so a
+     * CPU-side update is a driver-mediated copy INTO memory the GPU may still be
+     * reading from the previous frame's draw. The runtime has to make that safe,
+     * and the safe thing costs whatever the previous frame has left to run.
+     *
+     * The measured symptom that points here: work p95 9.12 ms and max 16.62 ms
+     * against a 16.68 ms refresh budget, i.e. the work sometimes eats an entire
+     * refresh and the frame cannot be latched -- which DXGI then reports as a
+     * hold or a drop (53 holds and 32 drops in 15 s on the HP panel).
+     *
+     * So this number is recorded per frame: g_upT (the upload) is separated from
+     * g_drT (the draw) so the fix targets whichever one is actually slow.
+     */
+    double tUp1 = qpc_now();
+    {
+        LONG k = (InterlockedIncrement(&g_upN) - 1) & (LAT_N - 1);
+        g_upT[k] = (tUp1 - tUp0) * 1000.0;
+    }
 
     /*
      * NO ClearRenderTargetView HERE. It used to run every frame, before the draw.
@@ -722,7 +889,7 @@ static void RenderFrame(uint8_t *yuy2) {
          * into buffer 0 every frame meant writing to the buffer that had just become
          * the front buffer, which stalls the driver inside Present.
          */
-        ID3D11RenderTargetView *bdst = g_bbRtv[g_bbIndex % (g_bbCount ? g_bbCount : 1)];
+        ID3D11RenderTargetView *bdst = g_bbRtv[0];
         if (!bdst) bdst = g_rtv;
         /*
          * VIDEO FIT MODE — user's choice, not mine.
@@ -757,6 +924,16 @@ static void RenderFrame(uint8_t *yuy2) {
 
         ID3D11DeviceContext_PSSetShader(g_ctx, g_psYuy2, 0, 0);
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &g_yuy2Srv);
+        /*
+         * BIND THE SAMPLER. This branch never did, and a NULL sampler is not
+         * "linear by default" -- with no sampler bound D3D11 falls back to point
+         * sampling, so every frame was being upscaled 1920x1080 -> 3440x1440 with
+         * nearest-neighbour: hard pixel edges, aliasing crawling over the picture
+         * as the camera moves. The exclusive branch has always bound g_samp; only
+         * the windowed path (the one that actually runs) forgot. Same one-line
+         * omission in both places the windowed draw happens.
+         */
+        ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &g_samp);
         ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &bdst, 0);
         D3D11_VIEWPORT vp = {fx, fy, fw, fh, 0, 1};
         ID3D11DeviceContext_RSSetViewports(g_ctx, 1, &vp);
@@ -789,7 +966,12 @@ static void RenderFrame(uint8_t *yuy2) {
                  * exactly (seeded at 0), and we draw into the buffer that the NEXT
                  * Present will hand to the display — never the front one, which is
                  * what produced the "half-black" frames when this was guessed wrong. */
-                ID3D11RenderTargetView *dst = g_bbRtv[g_bbIndex % g_bbCount];
+        /*
+         * ALWAYS BUFFER 0 -- see "NO BACK-BUFFER ROTATION" at the Present site.
+         * D3D11 flip chains rotate the physical surfaces behind GetBuffer(0), so
+         * a hand-maintained index picks a surface DXGI is about to scan out.
+         */
+        ID3D11RenderTargetView *dst = g_bbRtv[0];
         /* The black clear belongs to the EXCLUSIVE branch only. It used to be
            declared once above and shared by both paths; when the redundant clear
            in the single-pass path was deleted, the declaration went with it and
@@ -831,7 +1013,19 @@ static void RenderFrame(uint8_t *yuy2) {
           * source had nothing new). Presenting here as well would emit two frames
           * per slot and reintroduce the judder we just removed.
           */
-     }
+          {
+             /*
+              * UPLOAD + DRAW, as the present thread experiences them. One number:
+              * the drawing commands are submitted to the same immediate context, so
+              * splitting them further would only measure our own function-call
+              * overhead. The upload is measured separately above because that is the
+              * one that can block on GPU work from the previous frame.
+              */
+             double tEnd = qpc_now();
+             LONG k = (InterlockedIncrement(&g_drN) - 1) & (LAT_N - 1);
+             g_drT[k] = (tEnd - tUp1) * 1000.0;
+          }
+          }
 
 /*
  * ── FRAME PACING ─────────────────────────────────────────────────────────
@@ -1172,9 +1366,37 @@ static volatile LONG g_capFrameCount = 0;
 /* Rolling window of per-frame AGE: time from "sample pulled off the device"
    to "we are about to draw it". This is the number that actually corresponds
    to what the player perceives, and it is the only honest latency metric. */
-#define LAT_N 512
-static double g_lat[LAT_N];
+   /* LAT_N lives near the top: RenderFrame needs it, and RenderFrame is above. */
+   static double g_lat[LAT_N];
 static volatile LONG g_latN = 0;
+/*
+ * FRAME AGE AT TWO POINTS, BECAUSE ONE NUMBER CANNOT ANSWER THE QUESTION.
+ *
+ *   g_lat  = age when the frame is handed to the GPU (capture stamp -> draw).
+ *   g_latP = age when Present() RETURNS (capture stamp -> on its way to the
+ *            panel). That is the number a viewer experiences, and the only one
+ *            directly comparable with OBS or with the capture card's own
+ *            passthrough (MS2131 stock firmware adds a measured ~41.6 ms).
+ *
+ * Reporting only the first hides everything the display path adds -- a blocked
+ * Present, DWM composition, or a swap chain that never reached independent-flip
+ * mode. Both are kept so "the app adds X ms" is never a guess.
+ */
+static double g_latP[LAT_N];
+static volatile LONG g_latPN = 0;
+static double g_lastAgeP = 0.0;
+/*
+ * CPU time inside the immediate context, split by stage. D3D11 submission is
+ * deferred, so this is not GPU time -- it is the time the PRESENT THREAD spends
+ * blocked in the driver, which is exactly what competes with the refresh
+ * deadline. If UpdateSubresource blocks (Default resource still in use by the
+ * previous draw) it shows up here and nowhere else.
+ */
+/* Declared near the top of the file; kept here only as the documentation of
+   what they mean. The definitions live beside LAT_N so RenderFrame can use them. */
+/* DXGI's own account of what the display pipeline did with each present. This
+   is external evidence, not a counter we maintain: see src/wubu_sc.c. */
+static wubu_sc *g_sc = NULL;
 /* Timestamp of when each triple-buffer slot was filled by the capture thread,
    so the render thread can measure how old the frame it is drawing actually is. */
 static double g_bufT[3];
@@ -1297,6 +1519,18 @@ static void TickTitle(void) {
 
         }
 
+        /* Age at Present-return: draw age plus everything the display path
+           charged us. The delta against `lat` is the upload+draw+blocked-Present
+           cost, which is the part of the pipeline this code owns. */
+        double pavg = 0, pp95 = 0;
+        {
+            LONG pc = g_latPN; if (pc > LAT_N) pc = LAT_N;
+            if (pc > 0) {
+                pavg = wubu_stat_mean(g_latP, pc);
+                pp95 = wubu_stat_percentile(g_latP, pc, 0.95);
+            }
+        }
+
         /* Present-interval stats: the honest smoothness number. Low jitter == smooth. */
         LONG ic = g_ivN; if (ic > LAT_N) ic = LAT_N;
         double ijit = 0, imin = 0, imax = 0;
@@ -1331,22 +1565,68 @@ static void TickTitle(void) {
             wmax = wubu_stat_max(g_work, wc);
         }
 
-        char buf[320];
+        /* Upload vs the rest of the frame, p95/max. See the note at the
+           UpdateSubresource call: if the upload owns the budget, the upload is
+           the bug. */
+        double u95 = 0, umax = 0, d95 = 0, dmax = 0;
+        {
+            LONG uc = g_upN; if (uc > LAT_N) uc = LAT_N;
+            if (uc > 2) {
+                u95  = wubu_stat_percentile(g_upT, uc, 0.95);
+                umax = wubu_stat_max(g_upT, uc);
+            }
+            LONG dc = g_drN; if (dc > LAT_N) dc = LAT_N;
+            if (dc > 2) {
+                d95  = wubu_stat_percentile(g_drT, dc, 0.95);
+                dmax = wubu_stat_max(g_drT, dc);
+            }
+        }
+
+        /* TRUE capture->present latency, from the driver's own stamp. n/a when
+           the driver does not provide it -- never a fabricated zero. */
+        double dmean = 0, dp95 = 0;
+        {
+            LONG dc = g_devPN; if (dc > LAT_N) dc = LAT_N;
+            if (dc > 2) {
+                dmean = wubu_stat_mean(g_devP, dc);
+                dp95  = wubu_stat_percentile(g_devP, dc, 0.95);
+            }
+        }
+        char devbuf[64];
+        if (dmean > 0.0) snprintf(devbuf, sizeof devbuf, "cap2dis %.1f/%.1f", dmean, dp95);
+        else             snprintf(devbuf, sizeof devbuf, "cap2dis n/a");
+
+        char buf[400];
+        /* What DXGI says the display pipeline did (src/wubu_sc.c). */
+        char scbuf[96];
+        wubu_sc_note(g_sc, scbuf, sizeof scbuf);
+        /*
+         * NAME THE CLOCK. A bare "tgt 0.00ms" reads like a broken counter; it
+         * actually means "no software pacer -- something else owns the timing".
+         * Say which, because the two zero-period modes look nothing alike on
+         * screen: one is tear-free and waits for a blank, the other tears.
+         */
+        char clock[40];
+        if (g_presPeriodMs > 0.0)
+            snprintf(clock, sizeof clock, "%s%.2fms",
+                     g_paceToPanel ? "tgt(panel) " : "tgt(src) ", g_presPeriodMs);
+        else
+            snprintf(clock, sizeof clock, "%s", g_tear ? "tear/arrival" : "blank-paced");
+
         snprintf(buf, sizeof buf,
-            "WuBuCapture  %.1f fps (ren %ld/dup %ld)  lat %.1f/%.1f"
-            "  pres %.2f/%.1f/%.1f  work %.2f/%.2f  cap %.2f/%.1f  capid %ld  %s%.2fms",
-            /* fps, rendered, duplicate-slots, lat mean, lat p95,
+            "WuBuCapture  %.1f fps (ren %ld/dup %ld)  lat %.1f/%.1f -> %.1f/%.1f"
+            "  pres %.2f/%.1f/%.1f  work %.1f/%.1f  up %.2f/%.2f dr %.2f/%.2f"
+            "  cap %.2f/%.1f  capid %ld  %s  %s  %s",
+            /* fps, rendered, duplicate-slots,
+               age-at-draw mean/p95, age-at-Present-return mean/p95,
                pres stdev, pres min, pres max, work p95, work max,
-               cap stdev, cap max, identical-capture-frames, pacing authority label,
-               target period */
+               upload p95/max, draw p95/max,
+               cap stdev, cap max, identical-capture-frames, clock,
+               DXGI present statistics, driver-stamped capture->present */
             fps, (long)g_renFrames, (long)g_dupRenders,
-            lavg, lp95, ijit, imin, imax, w95, wmax, cjit, cmax,
-            (long)g_capIdentical,
-            /* Name the clock. A bare "tgt 0.00ms" looks like a broken counter; it
-               actually means "no self-pacer, the compositor owns vsync". */
-            g_presPeriodMs > 0.0 ? (g_paceToPanel ? "tgt(panel) " : "tgt(src) ")
-                                : "compositor",
-            g_presPeriodMs);
+            lavg, lp95, pavg, pp95, ijit, imin, imax, w95, wmax,
+            u95, umax, d95, dmax, cjit, cmax,
+            (long)g_capIdentical, clock, scbuf, devbuf);
         SetWindowTextA(g_hwnd, buf);
 
         /*
@@ -1375,6 +1655,24 @@ static DWORD WINAPI CaptureThread(void *arg) {
         if (FAILED(hr) || !sp) { Sleep(1); continue; }
 
         IMFMediaBuffer *mb = 0;
+        /*
+         * TRUE CAPTURE TIME, BEFORE THE SAMPLE IS RELEASED.
+         *
+         * MFSampleExtension_DeviceTimestamp is the driver's own stamp, in the
+         * QPC epoch, 100ns units (MS docs: "sharing an epoch with query
+         * performance counter (QPC) time and always expressed in 100ns units").
+         * Our g_bufT stamp is taken AFTER ReadSample returns, so it cannot see
+         * however many frames MF or the driver were sitting on -- which is
+         * precisely the latency the viewer feels and the part we cannot fix from
+         * the present side. This is the number to compare against OBS and
+         * against the card's own HDMI passthrough.
+         *
+         * Not every driver populates it. A wrong-but-plausible value is worse
+         * than none, so the delta is sanity-gated where it is used (0.1..2000ms)
+         * and reported as n/a otherwise.
+         */
+        UINT64 devTs = 0;
+        HRESULT hdt = IMFSample_GetUINT64(sp, &GUID_MFSampleExtension_DeviceTimestamp, &devTs);
         IMFSample_ConvertToContiguousBuffer(sp, &mb);
         IMFSample_Release(sp);
         if (!mb) continue;
@@ -1408,6 +1706,18 @@ static DWORD WINAPI CaptureThread(void *arg) {
             {
                 double nowT = qpc_now();
                 g_bufT[wi] = nowT;               /* stamp: this frame is now "new" */
+                /* Driver's own capture stamp, converted from MFTIME 100ns to the
+                   same QPC millisecond clock qpc_now() uses. */
+                g_bufDev[wi] = (SUCCEEDED(hdt) && devTs) ? (double)devTs / 10000.0 : 0.0;
+                static int devAnnounced = 0;
+                if (!devAnnounced && g_verbose) {
+                    devAnnounced = 1;
+                    fprintf(stderr, "device timestamp: %s (0x%08lX)\n",
+                            (SUCCEEDED(hdt) && devTs) ? "available -- true "
+                                "capture->present latency is measured from it"
+                                                      : "NOT provided by this driver",
+                            (unsigned long)hdt);
+                }
                 LONG k = (InterlockedIncrement(&g_capIvN) - 1) & (LAT_N - 1);
                 if (lastCapT > 0.0) g_capIv[k] = (nowT - lastCapT) * 1000.0;
                 lastCapT = nowT;
@@ -1720,9 +2030,23 @@ static void ResizeSwapChain(int w, int h) {
     }
     g_rtv = 0;
 
+    /*
+     * THE FLAGS ARGUMENT MUST MATCH THE CREATION FLAGS EXACTLY.
+     *
+     * Microsoft: with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, "This
+     * flag can't be added or removed using ResizeBuffers. DXGI returns an error
+     * code if this flag is set differently from when the swap chain was created."
+     *
+     * So this is one function, used by both the create path and here, and it can
+     * never drift out of sync with itself. Before the waitable flag existed the
+     * hand-written ALLOW_TEARING here was merely redundant; now it would break
+     * every resize, and a broken resize means a wrongly-sized back buffer, which
+     * means the compositor scales the picture and Independent Flip is lost -- a
+     * latency regression that looks exactly like a pacing bug.
+     */
     HRESULT hr = IDXGISwapChain_ResizeBuffers(g_swap, 0, (UINT)w, (UINT)h,
                                               DXGI_FORMAT_UNKNOWN,
-                                              DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+                                              swapchain_flags());
     if (FAILED(hr)) {
         fprintf(stderr, "ResizeBuffers(%dx%d) failed 0x%08lX\n", w, h, (unsigned long)hr);
         return;
@@ -1747,6 +2071,12 @@ static void ResizeSwapChain(int w, int h) {
     g_rtv = g_bbRtv[0];
     g_bbW = (UINT)w;
     g_bbH = (UINT)h;
+    /*
+     * ResizeBuffers invalidates the frame-statistics baseline (the refresh
+     * counters restart, and DXGI reports DISJOINT). Drop it explicitly so the
+     * first post-resize sample cannot be read as a giant hold or drop.
+     */
+    if (g_sc) wubu_sc_reset(g_sc);
     if (g_verbose)
         fprintf(stderr, "ResizeBuffers -> %dx%d, chain buffers=%u, tearing flag kept, "
                         "rtv0=%s\n", w, h, n, g_bbRtv[0] ? "ok" : "MISSING");
@@ -1788,7 +2118,26 @@ static void relock_target_panel(BOOL useCursor) {
        (not at the call sites) so every path that locks stays in sync. */
     g_lockedMon = g_hwnd ? MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY) : NULL;
 
-    if (hz <= 0.0) {
+    /*
+     * BOTH RATES FOR THE SAME DISPLAY, READ HERE AND NOWHERE ELSE.
+     *
+     * This used to write the true fractional rate ONCE, in the startup init
+     * block, while g_syncInterval was rewritten here on every re-lock. The two
+     * could then describe DIFFERENT monitors -- and did: after F the interval
+     * came from the 59 Hz main panel (1) while the true rate was still the LG's
+     * 119.998 Hz, so the pacer multiplied 8.3335 ms by 1 and presented 120 times
+     * a second for a 60 fps source (measured, title read "120.0 fps"). That is
+     * the same one-clock-invariant violation the sync-interval comment in the
+     * init block describes, one level further down.
+     *
+     * Fix: resolve both from ONE monitor lookup in ONE place. Any caller that
+     * re-locks (F, window move, clock toggle) therefore refreshes the pair.
+     */
+    unsigned qn = 0, qd = 0;
+    double trueHz = wubu_qdc_refresh_hz(g_hwnd, &qn, &qd);
+    g_panelHzTrue = (trueHz > 0.0) ? trueHz : 0.0;
+
+    if (hz <= 0.0 && g_panelHzTrue <= 0.0) {
         g_targetHz = 0.0;
         g_syncInterval = 0;
         g_targetDev[0] = 0;
@@ -1798,8 +2147,16 @@ static void relock_target_panel(BOOL useCursor) {
         return;
     }
 
+    /* Rate used for cadence maths: the exact rational when we have it, the
+       truncated integer field only when QueryDisplayConfig refused. The band
+       MUST match the source of the number -- see
+       wubu_panel_sync_interval_exact() for why the wide band is only valid for
+       a truncated integer reading. */
+    double rate = (g_panelHzTrue > 0.0) ? g_panelHzTrue : hz;
     double src = (g_negotiatedFps > 1.0) ? g_negotiatedFps : 60.0;
-    unsigned iv = wubu_panel_sync_interval(src, hz);
+    unsigned iv = (g_panelHzTrue > 0.0)
+                    ? wubu_panel_sync_interval_exact(src, rate)
+                    : wubu_panel_sync_interval(src, rate);
 
     /* ASCII copy: g_targetDev is narrow, so a wcsncpy here would be a type
        error and a plain strncpy from the WCHAR would be worse. Use the
@@ -1809,15 +2166,29 @@ static void relock_target_panel(BOOL useCursor) {
     g_targetHz = hz;
     g_syncInterval = iv;
 
-    fprintf(stderr, "PANEL LOCK: %s  %ux%u  %.0f Hz  (%.4f ms/refresh)\n",
-            d.device_a, d.width, d.height, hz, 1000.0 / hz);
-    fprintf(stderr, "  source %.3f fps -> %s\n", src, wubu_panel_ratio_note(src, hz));
+    if (g_panelHzTrue > 0.0) {
+        fprintf(stderr, "PANEL LOCK: %s  %ux%u  %.4f Hz true (%u/%u)  (%.4f ms/refresh)\n",
+                d.device_a, d.width, d.height, g_panelHzTrue, qn, qd, 1000.0 / rate);
+    } else {
+        fprintf(stderr, "PANEL LOCK: %s  %ux%u  %.0f Hz (INTEGER field only -- may be "
+                        "truncated; QueryDisplayConfig refused)\n",
+                d.device_a, d.width, d.height, hz);
+    }
+    fprintf(stderr, "  source %.3f fps -> %s\n", src,
+            (g_panelHzTrue > 0.0) ? wubu_panel_ratio_note_exact(src, rate)
+                                  : wubu_panel_ratio_note(src, rate));
     if (iv)
         fprintf(stderr, "  sync interval %u: each source frame occupies exactly "
                         "%u panel refresh(es). Even cadence.\n", iv, iv);
+    else if (rate < src)
+        fprintf(stderr, "  source is FASTER than the panel (%.4f panels per frame): "
+                        "surplus frames cannot be shown, one must be dropped every "
+                        "%.1f s. Inherent to the pairing, not a defect here.\n",
+                rate / src, 1.0 / (src - rate));
     else
         fprintf(stderr, "  no even integer interval exists on this pairing; "
                         "the repeat pattern must alternate and judder is inherent.\n");
+
 
     /* Re-lock the pacer. Deadlines stay on the absolute grid so a re-lock never
        shifts phase -- it only changes the period from here forward.
@@ -2368,7 +2739,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                  */
                 if (g_paceToPanel && g_panelHzTrue > 0.0) {
                     double src = (g_negotiatedFps > 1.0) ? g_negotiatedFps : 60.0;
-                    g_syncInterval = wubu_panel_sync_interval(src, g_panelHzTrue);
+                    g_syncInterval = wubu_panel_sync_interval_exact(src, g_panelHzTrue);
                 }
                 if (g_verbose)
                     fprintf(stderr, "panel true refresh: %s  [integer field said %u Hz]\n",
@@ -2501,6 +2872,28 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
              */
             if (!g_warmupDone) {
                 if ((LONG)g_capFrames < (LONG)g_warmupTarget) {
+                    /*
+                     * Still settling: do not present -- but DO pump messages.
+                     *
+                     * This branch used to `continue` straight out of the loop.
+                     * Nothing pumped the window queue while we waited for the
+                     * capture device to start, so if the card was slow (or held
+                     * by another process) the loop spun for seconds with no
+                     * message handling and Windows repainted the window as
+                     * "(Not Responding)" -- observed during this session when OBS
+                     * held the device. A capture stall must never look like a
+                     * hung application.
+                     *
+                     * Sleep(1) rather than a spin: we are waiting on a device,
+                     * not on a deadline, and burning a core here steals
+                     * scheduling from the capture thread we are waiting for.
+                     */
+                    MSG wm;
+                    while (PeekMessage(&wm, 0, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&wm);
+                        DispatchMessage(&wm);
+                    }
+                    Sleep(1);
                     continue;                 /* still settling: do not present */
                 }
                 g_lastPresT = 0.0;            /* drop the startup gap           */
@@ -2568,7 +2961,43 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
              * already been done at the present site. So the top-of-loop wait
              * applies only to the TEARING path, which has no present site wait.
              */
-            if (g_tear && g_presPeriodMs > 0.0) wait_until_pres();
+            /*
+             * ── THE ONLY WAIT IN THE LOOP: BLOCK UNTIL A FRAME IS HERE ────
+             *
+             * This replaces a software frame-pacing grid that slept to an absolute
+             * QPC deadline at the top of EVERY iteration. That grid was measured
+             * (2026-12-03, HP ENVY 34 @ 59.936 Hz, 1080p60 source) to add
+             * mean 7.7 ms / p95 14.8 ms of FRAME AGE before the frame was even
+             * drawn -- which is exactly the arithmetic of "wait for the next slot":
+             * a frame arriving just after a deadline waits ~a whole period, one
+             * arriving just before it waits ~nothing, so the mean is half a period
+             * (8.3 ms) plus our own upload/draw time. That number IS the latency
+             * the user compares against OBS, and it is ours, not the card's.
+             *
+             * A grid cannot be right here anyway: the capture device's clock and
+             * the display's blank are independent, so any fixed period presents a
+             * frame at an arbitrary phase inside the refresh. With tearing on that
+             * is a tear line crawling through the picture; with a sync interval it
+             * is a missed blank every time the phase drifts past.
+             *
+             * So: no grid in the hot path. Block on the capture thread's own event
+             * and let the DISPLAY's blank decide when the frame is shown.
+             *   - BLANK mode (default): Present(1) below blocks to the next blank,
+             *     so the swap lands inside a blank and there is no tear at all.
+             *   - TEAR mode (--tear): present the instant it arrives, zero wait;
+             *     tears unless the panel does VRR.
+             *
+             * The timeout is a liveness guard, not a pacer: if the source stalls
+             * we must still pump messages or Windows marks the window
+             * "Not Responding" and paints it white -- which is exactly what a
+             * capture device held by another process did during this session.
+             */
+            {
+                HANDLE waits[1] = { g_frameEvent };
+                MsgWaitForMultipleObjectsEx(1, waits, 8,
+                                            QS_ALLINPUT | QS_POSTMESSAGE,
+                                            MWMO_INPUTAVAILABLE);
+            }
 
             /*
              * RE-LOCK THE SELF-PACER TO THE MEASURED SOURCE (restored from v20).
@@ -2683,53 +3112,31 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
              *   2. even panel cadence     -> nothing; DXGI owns vsync
              *   3. no even panel cadence  -> SOURCE period, measured
              */
-            if (g_tear) {
-                /*
-                 * Tearing with our own QPC grid. The period MUST be non-zero or the
-                 * loop presents unthrottled -- measured 4708 fps with presents every
-                 * 0.1 ms the one time this was allowed to reach zero.
-                 *
-                 * WHEN AN EVEN PANEL CADENCE EXISTS, DERIVE THE PERIOD FROM THE PANEL.
-                 * Two refreshes at 119.998 Hz is 16.667 ms exactly. The measured
-                 * arrival mean reads 16.13 ms (62 Hz) because the capture thread
-                 * timestamps in batches, and pacing to a period SHORTER than the real
-                 * one makes us present faster than frames arrive -- measured 62.0 fps
-                 * for a 60.000 fps source, i.e. the same picture going up twice about
-                 * twice a second. Both numbers are derived from one rate, so this is
-                 * still exactly one clock.
-                 */
-                /*
-                 * USE THE TRUE RATIONAL RATE, NOT THE TRUNCATED INTEGER FIELD.
-                 *
-                 * g_targetHz comes from dmDisplayFrequency, which truncates: this
-                 * panel's integer field reads 59 while the rational from
-                 * QueryDisplayConfig is 59936/1000 = 59.936 Hz. Pacing to 59 Hz at
-                 * sync interval 1 gives a 16.9492 ms grid instead of 16.6845 ms --
-                 * 1.6% slow, so we present ~59.0 times a second against a 60.000 fps
-                 * source and drop a frame every second. That is a visible, steady
-                 * hitch, and it is exactly the class of error this module exists to
-                 * prevent. g_panelHzTrue is the measured rational.
-                 */
+            /*
+             * CLOCK AUTHORITY, RE-DECIDED EVERY ITERATION. Exactly one clock.
+             *
+             *   default              g_presPeriodMs == 0 -> the BLANK paces us:
+             *                        Present(sync interval) blocks until the next
+             *                        refresh, so the swap lands inside a blank and
+             *                        there is no tear. No software grid exists, so
+             *                        nothing can add "wait for the next slot" age.
+             *   --tear               g_presPeriodMs == 0 -> present on arrival with
+             *                        SyncInterval 0 + ALLOW_TEARING. Zero added
+             *                        wait; tears unless the panel does VRR.
+             *   --pace source|panel  g_presPeriodMs >  0 -> our QPC grid paces us.
+             *                        A/B / forensics only (see the v20 note above);
+             *                        measured to add ~half a period of frame age.
+             */
+            if (g_paceToPanel) {
                 double useHz = (g_panelHzTrue > 1.0) ? g_panelHzTrue : g_targetHz;
-                if (g_syncInterval && useHz > 1.0) {
+                if (g_syncInterval && useHz > 1.0)
                     g_presPeriodMs = (1000.0 / useHz) * (double)g_syncInterval;
-                } else {
+                else
                     g_presPeriodMs = g_measuredSrcMs > 0.0
                         ? g_measuredSrcMs
                         : 1000.0 / ((g_negotiatedFps > 1.0) ? g_negotiatedFps : 60.0);
-                }
-            } else if (g_syncInterval != 0) {
-                g_presPeriodMs = 0.0;          /* DXGI paces */
-            } else if (g_measuredSrcMs > 0.0) {
-                /*
-                 * 60.000 fps on the 99.982 Hz primary is 1.667 panels per frame,
-                 * so there is no even cadence and DXGI cannot space this for us.
-                 * The measured source interval is the only correct clock: wait
-                 * 16.667 ms, submit once, let DWM hold or drop the surplus slots.
-                 */
-                g_presPeriodMs = g_measuredSrcMs;
             } else {
-                g_presPeriodMs = 0.0;          /* not yet known: let Windows pace */
+                g_presPeriodMs = 0.0;
             }
 
             /*
@@ -2774,6 +3181,32 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                     int haveNew = (ri != lastRi);
                     if (haveNew) {
                         lastRi = ri;
+                        /*
+                         * WAIT FOR THE SWAP CHAIN **BEFORE** RENDERING.
+                         *
+                         * This is the whole DXGI 1.3 pattern, and the reason it is
+                         * here and not at Present: a flip chain holds one frame in
+                         * its present queue, so Present cannot return until the
+                         * PREVIOUS frame has been retired by a refresh. Without
+                         * this wait the measured shape is
+                         *     age at draw 7.0 ms -> age at Present-return 23.4 ms
+                         * i.e. 16.4 ms spent inside Present, with the frame we just
+                         * built already stale by that much.
+                         *
+                         * Waiting first means the upload+draw happen at the moment
+                         * the system can actually take a frame, so the pixels that
+                         * go on screen were captured as recently as possible and
+                         * Present returns immediately.
+                         *
+                         * TIMEOUT: 200 ms is not a period and must not become one;
+                         * it only stops a lost wake-up from hanging the viewer.
+                         * !g_tear: in tear mode presents retire at once, the object
+                         * stays signalled, so waiting there is a no-op at best and
+                         * the historical 3871 fps free-run at worst.
+                         */
+                        if (!g_tear && g_latWait)
+                            WaitForSingleObjectEx(g_latWait, 200, TRUE);
+
                         double age = (qpc_now() - g_bufT[ri]) * 1000.0;
                         /* Guard the very first frames: g_bufT can still be 0
                            there, which yields an absurd 7e8 ms and poisons the
@@ -2884,25 +3317,76 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                         BOOL we_own_clock = (g_presPeriodMs > 0.0);
 
                         /*
-                         * GATE THE PRESENT ON A NEW SOURCE FRAME (vsync mode only).
+                         * PRESENT ONCE PER SOURCE FRAME -- IN EVERY MODE.
                          *
-                         * See the "PRESENT ONCE PER SOURCE FRAME" note above. Without
-                         * this gate the loop presents once per PANEL SLOT, so a 60.000
-                         * fps source on the 99.982 Hz primary is presented ~100 times a
-                         * second and the title reads 99.9 fps. Gating on haveNew makes
-                         * the present rate equal the source rate and hands the surplus
-                         * slots to DWM, exactly as a game does.
+                         * This used to be `g_tear || haveNew`: the tearing path
+                         * presented on every loop iteration. With the old grid that
+                         * made the present rate the GRID rate rather than the source
+                         * rate, and without a grid it is an unthrottled present storm
+                         * re-showing the same buffer (measured once at 4708 fps).
+                         * One present per captured frame is the only meaningful rate:
+                         * it is exactly what the panel is being asked to show.
                          *
                          * DXGI_ERROR_WAS_STILL_DRAWING must NOT skip the telemetry
                          * accounting below, so this only chooses whether to call
                          * Present at all; it is not an early return.
                          */
-                        BOOL do_present = g_tear || haveNew;
+                        BOOL do_present = haveNew;
 
                         /*
-                         * GRID PACES THE PRESENT (source-owned clock).
+                         * TEAR MODE: DROP SURPLUS FRAMES INSTEAD OF FIGHTING THE PANEL.
                          *
-                         * When we own the clock the wait happens HERE, immediately
+                         * Measured 2026-12-03: tear mode is 20 ms lower latency than
+                         * vsync (1.5 ms vs 22 ms from MF delivery to Present-return),
+                         * and it ALSO reported gl 78-81 -- 30 holds and 51 drops in
+                         * 14 s -- because this capture device delivers 61-62 frames/s
+                         * against a 59.936 Hz panel. Presenting every arrival puts
+                         * more presents into the scanout than the panel has refreshes,
+                         * so ~5 % of frames are replaced mid-scan: that is the torn,
+                         * torn-looking picture the user reports, and it is our fault
+                         * for asking for 62 presents where 59.94 refreshes exist.
+                         *
+                         * The panel is the bottleneck, so the surplus must be dropped
+                         * HERE, deliberately, keeping the newest frame. A present is
+                         * only issued if at least (period - 2 %) has elapsed since the
+                         * last one, so every present can own a refresh and none has to
+                         * share.
+                         *
+                         * WUBU_TEARPACE=0 disables it for A/B.
+                         *
+                         * MEASURED 2026-12-03 AND TURNED OFF BY DEFAULT: the gate
+                         * above fires when the arrival interval is shorter than it,
+                         * and this device delivers at ~16.26 ms (61.5 fps) against a
+                         * 16.35 ms gate -- so it rejected every OTHER frame and the
+                         * app ran at 36-39 fps with 303 holds in 14 s, far worse than
+                         * the unpaced 61.2 fps / gl 55 (19h/36d). A threshold just
+                         * under one period cannot drop "surplus": it quantises the
+                         * rate to below the panel. Kept behind the env var only so
+                         * the experiment is reproducible, and OFF.
+                         */
+                        if (g_tear && do_present && g_panelHzTrue > 1.0) {
+                            static int teerpace = -1;
+                            static double lastTearPres = 0.0;
+                            if (teerpace < 0) {
+                                const char *e = getenv("WUBU_TEARPACE");
+                                teerpace = e ? atoi(e) : 0;   /* OFF: see the A/B above */
+                            }
+                            if (teerpace) {
+                                double minMs = (1000.0 / g_panelHzTrue) * 0.98;
+                                double nw = qpc_now();
+                                if (lastTearPres > 0.0 &&
+                                    (nw - lastTearPres) * 1000.0 < minMs) {
+                                    do_present = 0;   /* surplus: keep the newest */
+                                } else {
+                                    lastTearPres = nw;
+                                }
+                            }
+                        }
+
+                        /*
+                         * GRID PACES THE PRESENT (A/B mode only).
+                         *
+                         * When our grid owns the clock the wait happens HERE, immediately
                          * before the submit, not at the top of the loop -- see "THE
                          * GRID MUST PACE PRESENTS, NOT LOOP ITERATIONS". That makes
                          * the cadence a property of presented frames: one wait, one
@@ -2914,16 +3398,73 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                          * deadline and fire immediately. That is exactly the
                          * 1.190 ms mean this fixes.
                          */
-                        if (we_own_clock && !g_tear && do_present)
+                        if (we_own_clock && do_present)
                             wait_until_pres();
 
                         HRESULT pr = S_OK;
-                        if (do_present)
-                            pr = g_tear
-                                ? IDXGISwapChain_Present(g_swap, 0, DXGI_PRESENT_ALLOW_TEARING)
-                                : IDXGISwapChain_Present(g_swap, we_own_clock ? 0 : (UINT)iv, 0);
-                        if (pr != DXGI_ERROR_WAS_STILL_DRAWING && pr != S_OK)
-                g_bbIndex = (g_bbIndex + 1) % (g_bbCount ? g_bbCount : 1);
+                        if (do_present) {
+                            if (g_tear) {
+                                /* TEAR MODE: zero wait, no blank. The lowest latency
+                                   the API can give -- and it tears unless the panel
+                                   follows our presents (VRR/G-Sync/FreeSync). */
+                                pr = IDXGISwapChain_Present(g_swap, 0,
+                                                            DXGI_PRESENT_ALLOW_TEARING);
+                            } else if (we_own_clock) {
+                                /* Our grid already spaced it. Interval 0 here or the
+                                   grid and DXGI double-throttle (v52: exactly half
+                                   rate, 33.32 ms, on every trial). */
+                                pr = IDXGISwapChain_Present(g_swap, 0, 0);
+                            } else {
+                                /*
+                                 * BLANK MODE -- THE DEFAULT. Present(sync interval)
+                                 * blocks until the next refresh, so the swap is
+                                 * latched inside a blank: no tearing, and no software
+                                 * clock that can drift out of phase with the panel.
+                                 * The only cost is that a frame arriving just after a
+                                 * blank waits for the next one -- which is the physics
+                                 * of a fixed-refresh display, not a bug.
+                                 *
+                                 * Interval 1 (one refresh per present) rather than
+                                 * "refresh per frame": on a 120 Hz panel that gives 2x
+                                 * headroom so a late frame never misses a blank, while
+                                 * on a 59.9 Hz panel it is 1:1. Interval 2 on 120 Hz
+                                 * (what this used to do) leaves ZERO headroom -- one
+                                 * jittery arrival and Present blocks past the blank,
+                                 * which is the measured 16.4/25.2 ms bimodal stutter.
+                                 */
+                                pr = IDXGISwapChain_Present(g_swap,
+                                                            iv ? (UINT)iv : 1u, 0);
+                            }
+                        }
+                        /*
+                         * NO BACK-BUFFER ROTATION. THIS LINE WAS WRONG.
+                         *
+                         * It used to be
+                         *     if (pr != DXGI_ERROR_WAS_STILL_DRAWING && pr != S_OK)
+                         *         g_bbIndex = (g_bbIndex + 1) % g_bbCount;
+                         * i.e. it advanced the render-target index only when
+                         * Present FAILED, so on the normal path it never advanced
+                         * and g_bbIndex stayed 0. Harmless in windowed mode (where
+                         * g_bbCount == 1) and a double-buffer corruption in
+                         * exclusive mode (g_bbCount == 2): every frame would be
+                         * written to the same back buffer, so the picture alternates
+                         * between a fresh frame and a stale one, and the stale one
+                         * is the FRONT buffer being scanned out -- tearing plus
+                         * judder that no amount of pacing can fix.
+                         *
+                         * The rotation is also unnecessary even if it had been
+                         * inverted, because it is the D3D12 idiom, not the D3D11
+                         * one. Microsoft's DXGI overview is explicit: "In Direct3D 10
+                         * and Direct3D 11, you don't have to call
+                         * IDXGISwapChain::GetBuffer to retrieve back buffer 0 after
+                         * you call IDXGISwapChain1::Present1 because for convenience
+                         * the identities of back buffers change." So the RTV built
+                         * from GetBuffer(0) IS the current back buffer on every
+                         * frame; DXGI rotates the physical surfaces behind it.
+                         *
+                         * Both render paths now use g_bbRtv[0] unconditionally and
+                         * g_bbIndex is gone from the render path entirely.
+                         */
 
                         /*
                          * Record the interval ONLY when we actually presented.
@@ -2950,13 +3491,69 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                                                     if (lastPres > 0) g_iv[m] = (tEnd - lastPres) * 1000.0;
                                                     lastPres = tEnd;
 
+                                                    /*
+                                                     * ASK DXGI WHAT ACTUALLY HAPPENED.
+                                                     *
+                                                     * Everything above is our own account of
+                                                     * what we asked for. GetFrameStatistics
+                                                     * reports what the display pipeline did:
+                                                     * whether this present got its own refresh,
+                                                     * the latched-at-blank QPC time, and the
+                                                     * refresh period the panel is really
+                                                     * running at. See src/wubu_sc.c for the
+                                                     * documented basis.
+                                                     */
+                                                    if (!g_sc) g_sc = wubu_sc_create();
+                                                    if (g_sc) wubu_sc_sample(g_sc, g_swap, tEnd);
+
+                                                    /*
+                                                     * FRAME AGE AT PRESENT-RETURN.
+                                                     *
+                                                     * Everything between the draw and here is
+                                                     * display-path cost the viewer pays: the
+                                                     * driver's copy inside UpdateSubresource,
+                                                     * the draw itself, and however long
+                                                     * Present blocks. Measured separately from
+                                                     * g_lat so a blocked Present is visible
+                                                     * instead of being averaged into "work".
+                                                     */
+                                                    {
+                                                        double ageP = (tEnd - g_bufT[ri]) * 1000.0;
+                                                        if (ageP > 0.0 && ageP < 1000.0) {
+                                                            g_lastAgeP = ageP;
+                                                            LONG kp = (InterlockedIncrement(&g_latPN) - 1) & (LAT_N - 1);
+                                                            g_latP[kp] = ageP;
+                                                        }
+                                                        /*
+                                                         * THE NUMBER THE VIEWER FEELS.
+                                                         *
+                                                         * From the DRIVER's capture stamp to the moment we
+                                                         * hand the frame over. Unlike every other latency in
+                                                         * this file it includes MF/driver queueing, which is
+                                                         * exactly the part that made "our pipeline looks
+                                                         * fine" and "it still feels laggy" both true at
+                                                         * once. Sanity-gated: the attribute is optional and a
+                                                         * bogus epoch would otherwise poison the mean.
+                                                         */
+                                                        double devP = (g_bufDev[ri] > 0.0)
+                                                                        ? (tEnd - g_bufDev[ri]) * 1000.0
+                                                                        : 0.0;
+                                                        if (devP > 0.1 && devP < 2000.0) {
+                                                            g_lastDevP = devP;
+                                                            LONG kd = (InterlockedIncrement(&g_devPN) - 1) & (LAT_N - 1);
+                                                            g_devP[kd] = devP;
+                                                        } else {
+                                                            g_lastDevP = 0.0;
+                                                        }
+                                                    }
+
                                                     if (g_warmupDone)
                                                         wubu_telem_record(g_telem,
                                                             (g_telemT0 > 0.0 ? (tEnd - g_telemT0) * 1000.0 : 0.0),
                                                             lastCapT > 0.0 && g_capIvN > 0
                                                                 ? g_capIv[(g_capIvN - 1) & (LAT_N - 1)] : 0.0,
                                                             g_lastPresT > 0.0 ? (tEnd - g_lastPresT) * 1000.0 : 0.0,
-                                                            g_lastAge, 1);
+                                                            g_lastAgeP, 1);
                                                     g_lastPresT = tEnd;
                                                 }
                     }

@@ -123,8 +123,21 @@ unsigned wubu_panel_sync_interval(double source_hz, double panel_hz);
 
 /* Human-readable verdict on the source/panel ratio. Never returns NULL.
    Returns ASCII (not WCHAR) so the caller can log it with fprintf without
-   mixing printf orientations on stderr -- see the device_a note in the header. */
+   mixing printf orientations on stderr -- see the device_a note in the header.
+   This variant assumes the panel rate may be a truncated integer (wide band). */
 const char *wubu_panel_ratio_note(double source_hz, double panel_hz);
+
+/* Same, for rates known EXACTLY (a QueryDisplayConfig rational). Uses a 0.05%
+   band, so 59.936 Hz against 60.000 fps is correctly reported as NOT evenly
+   cadenced instead of being rounded into a 1:1 claim it does not have. */
+const char *wubu_panel_ratio_note_exact(double source_hz, double panel_hz);
+
+/* Shared implementation: `tol` is the relative band around the nearest integer. */
+const char *wubu_panel_ratio_note_tol(double source_hz, double panel_hz, double tol);
+
+/* Integer sync interval for exactly-known rates; same 0.05% band as the exact
+   note above, and returns 0 when no integer interval is cadence-correct. */
+unsigned wubu_panel_sync_interval_exact(double source_hz, double panel_hz);
 
 #ifdef __cplusplus
 }

@@ -219,6 +219,40 @@ unsigned wubu_panel_sync_interval(double source_hz, double panel_hz) {
 }
 
 const char *wubu_panel_ratio_note(double source_hz, double panel_hz) {
+    return wubu_panel_ratio_note_tol(source_hz, panel_hz,
+                                     (1.0 / (panel_hz > 1.0 ? panel_hz : 1.0)) + 0.002);
+}
+
+unsigned wubu_panel_sync_interval_exact(double source_hz, double panel_hz) {
+    /*
+     * FOR RATES WE KNOW EXACTLY, THE BAND MUST BE TIGHT.
+     *
+     * wubu_panel_sync_interval() widens its tolerance to 1/panel_hz + 0.002
+     * because dmDisplayFrequency truncates a 59.936 Hz panel to 59. That is
+     * correct when the only number available IS the integer field -- but it is
+     * wrong the moment QueryDisplayConfig has given us the rational
+     * 59936/1000, because the widening then swallows a real mismatch:
+     *
+     *   59.936 Hz panel vs a 60.000 fps source = 0.998933 refreshes per frame,
+     *   a 0.107% deficit, i.e. one frame in 933 must be dropped -- a visible
+     *   hold every 15.6 seconds.
+     *
+     * With the wide band that reads "EVEN, 1 refresh per frame" and the app
+     * confidently claims a cadence it does not have. With this band it reads
+     * "no even interval", and the caller says so out loud.
+     *
+     * 0.05% is tighter than any real display mode's rate error (the DMT/CVT
+     * modes differ by >= 0.1%) and far looser than double-precision noise.
+     */
+    if (source_hz <= 1.0 || panel_hz <= 1.0) return 0;
+    double ratio = panel_hz / source_hz;
+    double nearest = floor(ratio + 0.5);
+    if (nearest < 1.0) return 0;
+    if (fabs(ratio - nearest) / nearest > 0.0005) return 0;
+    return (unsigned)nearest;
+}
+
+const char *wubu_panel_ratio_note_tol(double source_hz, double panel_hz, double tol) {
     static char buf[320];
     if (source_hz <= 1.0 || panel_hz <= 1.0) {
         snprintf(buf, sizeof buf,
@@ -226,21 +260,28 @@ const char *wubu_panel_ratio_note(double source_hz, double panel_hz) {
         return buf;
     }
     double ratio = panel_hz / source_hz;
-    unsigned iv = wubu_panel_sync_interval(source_hz, panel_hz);
+    double nearest = floor(ratio + 0.5);
+    unsigned iv = 0;
+    if (nearest >= 1.0 && fabs(ratio - nearest) / nearest <= tol)
+        iv = (unsigned)nearest;
     if (iv)
         snprintf(buf, sizeof buf,
-                 "panel %.2f Hz / source %.2f Hz = %.3f -> EVEN, %u refresh(es) per frame",
+                 "panel %.4f Hz / source %.4f Hz = %.6f -> EVEN, %u refresh(es) per frame",
                  panel_hz, source_hz, ratio, iv);
     else {
         double low  = floor(ratio);
         double frac = ratio - low;
         snprintf(buf, sizeof buf,
-                 "panel %.2f Hz / source %.2f Hz = %.3f -> NOT EVEN: %d then %d "
-                 "refreshes per frame repeating (fraction %.3f). No integer sync "
-                 "interval is cadence-correct here; the repeats must alternate, and "
-                 "that is the judder.",
+                 "panel %.4f Hz / source %.4f Hz = %.6f -> NOT EVEN: %d then %d "
+                 "refreshes per frame repeating (fraction %.4f). No integer sync "
+                 "interval is cadence-correct here.",
                  panel_hz, source_hz, ratio,
                  (int)low, (int)low + 1, frac);
     }
     return buf;
 }
+
+const char *wubu_panel_ratio_note_exact(double source_hz, double panel_hz) {
+    return wubu_panel_ratio_note_tol(source_hz, panel_hz, 0.0005);
+}
+
