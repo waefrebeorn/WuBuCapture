@@ -250,6 +250,14 @@ static int g_fitMode = 0;
  * A high ratio here is the "measures 60, looks like 30" fingerprint.
  */
 static volatile LONG g_capIdentical = 0;
+/*
+ * Per-slot CONTENT IDENTITY, published by the capture thread for the presenter.
+ * 1 = this frame is byte-identical to the one before it: the card repeated a
+ * frame because its USB output clock is not locked to the HDMI input. A repeat
+ * carries no new picture, so it must never consume a panel refresh -- spending
+ * one on it is how a unique motion frame gets thrown away instead.
+ */
+static volatile LONG g_bufDup[3];
 static unsigned long long g_prevCapHash = 0;
 static int g_capDupArmed = 0;
 static int g_winW = 1280, g_winH = 720;
@@ -2001,6 +2009,7 @@ static DWORD WINAPI CaptureThread(void *arg) {
         IMFMediaBuffer_Lock(mb, &d, &ml, &cl);
 
         if (d && cl >= (DWORD)CAP_W * CAP_H * 2) {
+            int capDup = 0;
             /*
              * Identity check on the RAW incoming frame, before it is copied: FNV-1a
              * over every 257th byte (~16k samples of the 4.1 MB YUY2 frame, cheap
@@ -2015,13 +2024,14 @@ static DWORD WINAPI CaptureThread(void *arg) {
                     hh ^= (unsigned long long)p[o];
                     hh *= 1099511628211ULL;
                 }
-                if (g_capDupArmed && hh == g_prevCapHash)
-                    InterlockedIncrement(&g_capIdentical);
+                capDup = (g_capDupArmed && hh == g_prevCapHash) ? 1 : 0;
+                if (capDup) InterlockedIncrement(&g_capIdentical);
                 g_prevCapHash = hh;
                 g_capDupArmed = 1;
             }
             /* Copy YUY2 to write buffer — NO CPU conversion */
             int wi = g_wrIdx;
+            g_bufDup[wi] = capDup;          /* presenter: do not spend a refresh on a repeat */
             memcpy(g_bufs[wi], d, (size_t)CAP_W * CAP_H * 2);
             {
                 double nowT = qpc_now();
@@ -3688,17 +3698,26 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                          * uneven, gaps stay bursty while renderMs stays small and flat.
                          */
                         double tR0 = qpc_now();
+                        /* Tell the presenter whether this frame carries a new picture.
+                           grid_wait() holds repeats instead of presenting them, so the
+                           one-drop-per-second the bucket used to take out of the stream
+                           comes out of the card's clock slack instead of motion. */
+                        if (g_vkctx) wubu_vk_source_dup(g_vkctx, (int)g_bufDup[ri]);
                         RenderFrame(g_bufs[ri], g_bufT[ri] * 1000.0);
                         if (g_stampLog) {
                             static FILE *sf = NULL;
                             static double lastStamp, lastGap;
                             if (!sf) { sf = fopen("build/runs/stamps.csv", "w");
-                                       if (sf) fprintf(sf, "stamp,gap,renderMs\n"); }
+                                       if (sf) fprintf(sf, "arrivalMs,gap,renderMs,presentMs\n"); }
                             double st = g_bufT[ri] * 1000.0;
                             lastGap = (lastStamp > 0.0) ? st - lastStamp : 0.0;
                             lastStamp = st;
-                            if (sf) { fprintf(sf, "%.4f,%.4f,%.4f\n",
-                                              st, lastGap, (qpc_now() - tR0) * 1000.0); fflush(sf); }
+                            /* presentMs is when the frame actually reached the swapchain;
+                               arrivalMs is when the card handed it to us. The pair separates
+                               "the card was late" from "we held a frame". */
+                            if (sf) { fprintf(sf, "%.4f,%.4f,%.4f,%.4f\n",
+                                              st, lastGap, (qpc_now() - tR0) * 1000.0,
+                                              qpc_now() * 1000.0); fflush(sf); }
                         }
                         {
                             static int _tr = 0;

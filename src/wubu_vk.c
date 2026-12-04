@@ -171,6 +171,8 @@ struct wubu_vk {
     double             lastPres, credit;   /* token bucket for even drops */
     int                forcePresent;  /* -1 auto, 0 immediate, 1 mailbox, 2 fifo */
     unsigned long long dropSurplus, presentedGate;
+    int                srcDup;        /* this frame repeats the previous picture */
+    unsigned long long dupHeld;       /* repeats held instead of presented */
     int                genCap;         /* max presents per source frame for this ratio */
     VkPresentModeKHR   wantMode;
     VkCommandBuffer    cmdGen[MAX_FRAMES_IN_FLIGHT];
@@ -2187,8 +2189,9 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     if (r != VK_SUCCESS) { seterr(c, "vkQueuePresentKHR", (int)r); return 2; }
     c->presents++;
     if ((c->presents % 120) == 0)
-        fprintf(stderr, "dir: presented %llu  surplus-dropped %llu  (%.1f%% dropped)\n",
-                c->presentedGate, c->dropSurplus,
+        fprintf(stderr, "dir: presented %llu  surplus-dropped %llu  repeats-held %llu"
+                        "  (%.1f%% dropped)\n",
+                c->presentedGate, c->dropSurplus, c->dupHeld,
                 (c->presentedGate + c->dropSurplus)
                     ? 100.0 * (double)c->dropSurplus / (double)(c->presentedGate + c->dropSurplus)
                     : 0.0);
@@ -3060,6 +3063,19 @@ void wubu_vk_set_panel_ms(wubu_vk *c, double panelMs) {
  */
 static int grid_wait(wubu_vk *c) {
     if (c->panelMs <= 0.0) return 1;
+    /*
+     * A REPEAT COSTS NOTHING AND MUST COST NOTHING.
+     *
+     * The card runs its own clock (~61.24 Hz) against a 60 Hz console, so it hands
+     * us the same picture twice roughly 1.2 times a second. Holding that repeat is
+     * visually free -- the identical image is already on screen -- whereas
+     * presenting it (or letting it spend credit) forces the bucket to discard a
+     * DIFFERENT frame, and that discarded frame is real motion. That swap, about
+     * 1.3 times a second, is the judder every rate counter said could not exist.
+     *
+     * Never during an OSD: the pill animates over identical content.
+     */
+    if (c->srcDup && c->osdUntil <= 0.0) { c->dupHeld++; return 0; }
     LARGE_INTEGER f, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q);
     double now = (double)q.QuadPart * 1000.0 / (double)f.QuadPart;
 
@@ -3107,6 +3123,12 @@ const char *wubu_vk_present_mode(const wubu_vk *c) {
     if (!c) return "?";
     return c->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAIL"
          : c->presentMode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "IMMD";
+}
+
+/* The capture thread reports whether the frame just handed over repeats the
+   previous picture. See grid_wait(). */
+void wubu_vk_source_dup(wubu_vk *c, int isDup) {
+    if (c) c->srcDup = isDup ? 1 : 0;
 }
 
 void wubu_vk_osd(wubu_vk *c, double seconds) {

@@ -87,6 +87,8 @@ void wubu_vk_content_get(wubu_vk *c, wubu_vk_content *out);
  * OFF: the plain decoded frame, no extra passes.
  */
 void wubu_vk_osd(wubu_vk *c, double seconds);
+/* Capture -> presenter: does this frame repeat the previous picture? */
+void wubu_vk_source_dup(wubu_vk *c, int isDup);
 
 /* Same pill as F1, with your own text (0xRRGGBB accent). */
 void wubu_vk_osd_text(wubu_vk *c, const char *l1, const char *l2, int accent, double seconds);
