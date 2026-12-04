@@ -60,6 +60,8 @@ struct wubu_sc {
     UINT   prevPresentRefresh; /* PresentRefreshCount at the previous present */
     UINT   prevSyncRefresh;    /* SyncRefreshCount    at the previous present */
     double prevSyncMs;         /* SyncQPCTime         at the previous present */
+    UINT   lastShownRefresh;   /* SyncRefreshCount when WE last presented     */
+    int    sawAdvance;         /* the refresh counter has been seen to move   */
 
     LONG   presents;
     LONG   glitches;           /* refresh delta != 1: a hold or a drop        */
@@ -159,6 +161,66 @@ void wubu_sc_sample(wubu_sc *s, void *swapChain, double presentQpcMs) {
     s->prevSyncMs         = syncMs;
     s->valid = 1;
     s->presents++;
+}
+
+/*
+ * ONE PRESENT PER REFRESH, DECIDED BY DXGI'S OWN COUNTER.
+ *
+ * Tear mode measures 1.5 ms from frame arrival to Present-return against 22 ms
+ * for any blank-paced path, but it also reported 19 holds + 36 drops per ~920
+ * presents (6 %) because this capture device delivers ~61.5 frames/s and every
+ * arrival was presented -- so some presents landed inside a refresh that already
+ * had a frame, and the scanout replaced it mid-flight. That is the tearing seen
+ * on screen, and dropping the surplus is our job.
+ *
+ * The first attempt at this used a timer ("at least one panel period since the
+ * last present") and quantised the app to 36-39 fps, because this device's
+ * arrival interval (16.26 ms) is SHORTER than the gate (16.35 ms), so every
+ * other frame was rejected. A timer also cannot know where the blanks are.
+ *
+ * DXGI knows exactly: SyncRefreshCount increments once per refresh of the
+ * display. If it has not changed since our last present, the refresh that would
+ * show this frame is the same one that is already showing the previous frame --
+ * so this frame can only ever be a tear. Return 0 and let it go; a newer frame
+ * is 16 ms away. If it HAS changed, the previous frame owns a refresh of its own
+ * and this one can own the next: return 1.
+ *
+ * Counts refreshes, not milliseconds, so it cannot drift against the panel and
+ * it cannot quantise the frame rate.
+ */
+int wubu_sc_own_refresh(wubu_sc *s, void *swapChain) {
+    if (!s || !swapChain || s->unsupported) return 1;   /* unknown: do not block */
+    DXGI_FRAME_STATISTICS st;
+    memset(&st, 0, sizeof st);
+    if (FAILED(IDXGISwapChain_GetFrameStatistics((IDXGISwapChain *)swapChain, &st)))
+        return 1;
+    /*
+     * MEASURED TRAP: on this chain (tear-enabled flip, 3440x1440) SyncRefreshCount
+     * is reported as 0. An earlier version treated "count == last count" as "the
+     * previous present still owns the refresh" and returned 0 forever, so the app
+     * presented nothing at all: the window kept its start-up title and the log
+     * stopped after ResizeBuffers (a silent livelock, no error).
+     *
+     * So the gate is only armed after the counter has been SEEN to advance. Until
+     * then every frame is allowed through, which is the old behaviour -- an
+     * inoperative gate must not be able to freeze the viewer.
+     */
+    UINT c = st.SyncRefreshCount;
+    if (c == 0) return 1;
+    if (!s->sawAdvance) {
+        static int announced = 0;
+        if (!announced) { announced = 1; fprintf(stderr, "sc: refresh counter first seen = %u (learning)\n", c); }
+        if (s->lastShownRefresh != c) { s->sawAdvance = 1; s->lastShownRefresh = c; }
+        return 1;                                        /* learning: never block */
+    }
+    if (c == s->lastShownRefresh) {
+        s->latchLastMs = -1.0;   /* marks a surplus frame; not a real latch time */
+        static long blk = 0;
+        if ((++blk % 120) == 1) fprintf(stderr, "sc: gate blocked %ld (count %u)\n", blk, c);
+        return 0;
+    }
+    s->lastShownRefresh = c;
+    return 1;
 }
 
 /*

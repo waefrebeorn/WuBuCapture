@@ -19,6 +19,11 @@ void     wubu_sc_reset(wubu_sc *s);
    millisecond clock the caller uses elsewhere. */
 void wubu_sc_sample(wubu_sc *s, void *swapChain, double presentQpcMs);
 
+/* 1 if a display refresh has begun since this module last said yes, 0 if the
+   previous present still occupies the current refresh (so this frame could only
+   tear). Counts DXGI refreshes, not milliseconds. Unknown -> always 1. */
+int  wubu_sc_own_refresh(wubu_sc *s, void *swapChain);
+
 /* Format a one-line status note into buf; returns buf. */
 const char *wubu_sc_note(const wubu_sc *s, char *buf, size_t n);
 
