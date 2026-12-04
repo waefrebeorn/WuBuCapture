@@ -478,10 +478,19 @@ static int make_swapchain(wubu_vk *c, int w, int h) {
          * block while the queue has room -- FIFO's cost is the blocking, not the
          * vblank lock. So: MAILBOX, then immediate, then FIFO as the floor.
          */
+        /*
+         * IMMEDIATE FIRST -- this is what the first Vulkan-default build did, and the
+         * owner judged that build better than the MAILBOX one that replaced it. It is
+         * his eyes on the glass, and the measurement agrees that there is nothing to
+         * choose between them on latency (1.7/2.9 vs 1.7/2.7 ms); what MAILBOX bought
+         * was tear-freedom on paper, which he did not ask to trade responsiveness for.
+         * The surplus bucket upstream already keeps unshowable frames off the queue,
+         * so most presents land where a scan can use them.
+         */
         c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-        if (c->presentMode != VK_PRESENT_MODE_MAILBOX_KHR) {
-            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if (c->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR) {
+            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
         }
     }
     /*
