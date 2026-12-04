@@ -293,6 +293,26 @@ static const char *g_vsSrc =
  *
  *   Total texture work: ~7M ops instead of ~24.8M, and the image is sharper.
  */
+/*
+ * LIMITED -> FULL RANGE WITH BT.709 LIMITED COEFFICIENTS. THIS WAS THE
+ * WASHED-OUT PICTURE.
+ *
+ * Measured on a captured frame of this window (ffmpeg signalstats: YMIN=16,
+ * YMAX=235) -- exactly the legal limited-range bounds, which proves the card's
+ * 16..235 codes were being written straight into a full-range backbuffer. On a
+ * PC monitor that shows as black lifted to 6.3 % grey and white crushed to 92 %,
+ * a grey veil over everything. The saturation was wrong by the same factor,
+ * because the old constants (1.57520 / 0.18750 / 0.46875 / 1.85645) are the
+ * FULL-range BT.709 ones.
+ *
+ * The card delivers YUY2, TV/limited range, bt709 (ffmpeg device probe:
+ * "yuyv422 ... tv, bt470bg/bt709"). So luma is offset by 16/255 and scaled by
+ * 255/219 = 1.1643836, then the limited-range BT.709 matrix applies:
+ *   R = 1.164(Y-16) + 1.793(Cr-128)
+ *   G = 1.164(Y-16) - 0.213(Cb-128) - 0.533(Cr-128)
+ *   B = 1.164(Y-16) + 2.112(Cb-128)
+ * Headroom above 235 (consoles do use it) is only clamped at the end.
+ */
 static const char *g_srcPsYuy2 =
     /*
      * Pass 1: raw YUY2 texel -> BGRA at native 1920x1080.
@@ -327,9 +347,9 @@ static const char *g_srcPsYuy2 =
     "    V = 0.5 * (t0.a + t1.a) - 0.501961;\n"
     "  }\n"
     "  float Y = ((px & 1) == 0) ? t0.r : t0.b;\n"
-    "  float R = Y + 1.57520 * V;\n"
-    "  float G = Y - 0.18750 * U - 0.46875 * V;\n"
-    "  float B = Y + 1.85645 * U;\n"
+    "  float R = (Y - 0.0627451) * 1.1643836 + 1.792741 * V;\n"
+    "  float G = (Y - 0.0627451) * 1.1643836 - 0.213249 * U - 0.532909 * V;\n"
+    "  float B = (Y - 0.0627451) * 1.1643836 + 2.112402 * U;\n"
     "  return float4(saturate(R), saturate(G), saturate(B), 1.0);\n"
     "}";
 
@@ -730,11 +750,12 @@ static HRESULT InitD3D11(void) {
     D3D11_TEXTURE2D_DESC sd2 = {0};
     sd2.Width = CAP_W;
     sd2.Height = CAP_H;
-    sd2.MipLevels = 1; sd2.ArraySize = 1;
+    sd2.MipLevels = 0; sd2.ArraySize = 1;   /* 0 = full chain, see GenerateMips */
     sd2.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     sd2.SampleDesc.Count = 1;
     sd2.Usage = D3D11_USAGE_DEFAULT;
     sd2.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    sd2.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
     ID3D11Device_CreateTexture2D(g_dev, &sd2, 0, &g_srcTex);
     ID3D11Device_CreateRenderTargetView(g_dev, (ID3D11Resource*)g_srcTex, 0, &g_srcRtv);
     ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource*)g_srcTex, 0, &g_srcSrv);
@@ -947,17 +968,34 @@ static void RenderFrame(uint8_t *yuy2) {
             ID3D11DeviceContext_ClearRenderTargetView(g_ctx, bdst, black);
         }
 
+                /*
+         * WINDOWED PATH: TWO PASSES, NOT ONE.
+         *
+         * This branch used to bind g_psYuy2 and draw it straight into the back buffer
+         * at WINDOW resolution. That shader indexes the source with tex.Load(int3(cx,
+         * py, 0)) -- an integer texel fetch -- so every output pixel took the NEAREST
+         * source pixel and the bound sampler was irrelevant (Load ignores samplers).
+         * Binding g_samp here therefore never bought bilinear filtering: the picture
+         * was nearest-neighbour in both upscale and downscale, which is the aliasing
+         * and shimmer on edges.
+         *
+         * Correct architecture, the same one the exclusive branch already used:
+         *   pass 1  decode YUY2 -> BGRA once, at the source's own 1920x1080
+         *   pass 2  one trilinear tap per output pixel, from the mip chain
+         * 2.07M + 4.95M fetches instead of one integer fetch per output pixel, and
+         * the downsample is filtered instead of point-sampled.
+         */
         ID3D11DeviceContext_PSSetShader(g_ctx, g_psYuy2, 0, 0);
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &g_yuy2Srv);
-        /*
-         * BIND THE SAMPLER. This branch never did, and a NULL sampler is not
-         * "linear by default" -- with no sampler bound D3D11 falls back to point
-         * sampling, so every frame was being upscaled 1920x1080 -> 3440x1440 with
-         * nearest-neighbour: hard pixel edges, aliasing crawling over the picture
-         * as the camera moves. The exclusive branch has always bound g_samp; only
-         * the windowed path (the one that actually runs) forgot. Same one-line
-         * omission in both places the windowed draw happens.
-         */
+        ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &g_srcRtv, 0);
+        D3D11_VIEWPORT vp1 = {0, 0, (float)CAP_W, (float)CAP_H, 0, 1};
+        ID3D11DeviceContext_RSSetViewports(g_ctx, 1, &vp1);
+        ID3D11DeviceContext_Draw(g_ctx, 4, 0);
+        /* GenerateMips requires the texture to be unbound as an output. */
+        ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 0, 0, 0);
+        ID3D11DeviceContext_GenerateMips(g_ctx, g_srcSrv);
+        ID3D11DeviceContext_PSSetShader(g_ctx, g_psScale, 0, 0);
+        ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &g_srcSrv);
         ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &g_samp);
         ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &bdst, 0);
         D3D11_VIEWPORT vp = {fx, fy, fw, fh, 0, 1};
@@ -1011,7 +1049,9 @@ static void RenderFrame(uint8_t *yuy2) {
         ID3D11DeviceContext_PSSetShader(g_ctx, g_psScale, 0, 0);
         ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &g_srcSrv);
         ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &g_samp);
-        ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &dst, 0);
+        ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 0, 0, 0);
+        ID3D11DeviceContext_GenerateMips(g_ctx, g_srcSrv);
+ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &dst, 0);
         D3D11_VIEWPORT vp2 = {0, 0, (float)g_bbW, (float)g_bbH, 0, 1};
         ID3D11DeviceContext_RSSetViewports(g_ctx, 1, &vp2);
         ID3D11DeviceContext_Draw(g_ctx, 4, 0);
