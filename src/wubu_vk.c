@@ -415,8 +415,21 @@ static int make_swapchain(wubu_vk *c, int w, int h) {
     VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, c->surface, &caps);
     if (r != VK_SUCCESS) { seterr(c, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", r); return 1; }
 
-    c->extent.width  = (caps.currentExtent.width  != UINT32_MAX) ? caps.currentExtent.width  : (uint32_t)w;
-    c->extent.height = (caps.currentExtent.height != UINT32_MAX) ? caps.currentExtent.height : (uint32_t)h;
+    /*
+     * A MINIMISED window legitimately reports currentExtent 0x0, and that is not
+     * UINT32_MAX, so the old test accepted it and created a 0x0 swapchain: the log
+     * read "swapchain 1264x681 -> 0x0 (requested 1264x681) rc=0", every present then
+     * failed and the app fell back to D3D11 and exited. Minimising is not an error.
+     * Treat a zero extent as "use what the window asked for".
+     */
+    uint32_t ew = caps.currentExtent.width, eh = caps.currentExtent.height;
+    if (ew == 0 || eh == 0 || ew == UINT32_MAX) { ew = (uint32_t)w; eh = (uint32_t)h; }
+    if (caps.minImageExtent.width  && ew < caps.minImageExtent.width)  ew = caps.minImageExtent.width;
+    if (caps.minImageExtent.height && eh < caps.minImageExtent.height) eh = caps.minImageExtent.height;
+    if (caps.maxImageExtent.width  && ew > caps.maxImageExtent.width)  ew = caps.maxImageExtent.width;
+    if (caps.maxImageExtent.height && eh > caps.maxImageExtent.height) eh = caps.maxImageExtent.height;
+    if (ew == 0 || eh == 0) { seterr(c, "swapchain extent is 0x0", 0); return 1; }
+    c->extent.width = ew; c->extent.height = eh;
 
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(c->phys, c->surface, &n, NULL);
@@ -1478,8 +1491,9 @@ int wubu_vk_resize(wubu_vk *c, int width, int height) {
     if (!c || !c->dev) return 1;
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->phys, c->surface, &caps) != VK_SUCCESS) return 1;
-    uint32_t w = (caps.currentExtent.width  != UINT32_MAX) ? caps.currentExtent.width  : (uint32_t)width;
-    uint32_t h = (caps.currentExtent.height != UINT32_MAX) ? caps.currentExtent.height : (uint32_t)height;
+    uint32_t w = caps.currentExtent.width, h = caps.currentExtent.height;
+    if (w == 0 || h == 0 || w == UINT32_MAX) { w = (uint32_t)width; h = (uint32_t)height; }
+    if (w == 0 || h == 0) return 0;   /* minimised: keep the current chain */
     if (w == c->extent.width && h == c->extent.height) return 0;
     vkDeviceWaitIdle(c->dev);
     uint32_t ow = c->extent.width, oh = c->extent.height;
