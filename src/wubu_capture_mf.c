@@ -1896,6 +1896,10 @@ static void TickTitle(void) {
             lavg, lp95, pavg, pp95, ijit, imin, imax, w95, wmax,
             u95, umax, d95, dmax, cjit, cmax,
             (long)g_capIdentical, clock, scbuf, devbuf, mfq, cnet);
+        if (g_vkctx) {
+            size_t L = strlen(buf);
+            snprintf(buf + L, sizeof buf - L, "  [%s]", wubu_vk_present_short(g_vkctx));
+        }
         SetWindowTextA(g_hwnd, buf);
 
         /*
@@ -2657,6 +2661,23 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
          * A A B B case a PS5 produces when it says 60 and draws 30). Blending two
          * real 60 fps frames would smear them, so that is not done.
          */
+        /*
+         * F2 — cycle the Vulkan present mode live and show it in the title bar.
+         *
+         * Tearing is not a bug that can be fixed while staying instant: IMMEDIATE lets
+         * the flip land mid-scan. MAILBOX cannot tear but the picture waits for a scan
+         * to collect it. FIFO adds a whole refresh. Which of those looks worst on this
+         * panel is an eyeball decision, so it is a key press, not a guess in the source.
+         */
+        if (w == VK_F2) {
+            if (g_vkctx) {
+                wubu_vk_cycle_present(g_vkctx);
+                fprintf(stderr, "F2 -> present: %s\n", wubu_vk_present_name(g_vkctx));
+            } else {
+                fprintf(stderr, "F2 needs the Vulkan path (drop --d3d11)\n");
+            }
+            return 0;
+        }
         if (w == VK_F1) {
             g_demo = !g_demo;
             if (g_vkctx) wubu_vk_set_demo(g_vkctx, g_demo);

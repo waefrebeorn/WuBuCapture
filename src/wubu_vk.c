@@ -169,6 +169,7 @@ struct wubu_vk {
     double             panelMs;       /* TRUE panel period: 16.6845, not 16.6667 */
     double             nextTick;      /* presentation grid, ms on the QPC clock */
     double             lastPres, credit;   /* token bucket for even drops */
+    int                forcePresent;  /* -1 auto, 0 immediate, 1 mailbox, 2 fifo */
     unsigned long long dropSurplus, presentedGate;
     int                genCap;         /* max presents per source frame for this ratio */
     VkPresentModeKHR   wantMode;
@@ -487,11 +488,31 @@ static int make_swapchain(wubu_vk *c, int w, int h) {
          * The surplus bucket upstream already keeps unshowable frames off the queue,
          * so most presents land where a scan can use them.
          */
+        /*
+         * MAILBOX by default: the standing complaint is tearing, and MAILBOX is the only
+         * mode that is both tear-free and non-blocking (2.6 ms present against FIFO's
+         * blocking 27.5 ms worst case). It cannot tear because the image is collected by
+         * a scan, not swapped mid-scan.
+         *
+         * F2 cycles MAILBOX -> FIFO -> IMMEDIATE live for anyone who would rather have
+         * the immediate flip and accept the tear; the title bar shows IMM / MBX / FIFO.
+         */
         c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        if (c->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR) {
-            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        if (c->presentMode != VK_PRESENT_MODE_MAILBOX_KHR) {
+            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
+    }
+    /*
+     * A live override from the keyboard (wubu_vk_cycle_present) wins over the automatic
+     * choice: on this panel the automatic choice cannot satisfy both "responsive" and
+     * "no tearing" at once, so the owner gets to flip between them and judge by eye.
+     */
+    if (c->forcePresent >= 0) {
+        VkPresentModeKHR want = (c->forcePresent == 0) ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                             : (c->forcePresent == 1) ? VK_PRESENT_MODE_MAILBOX_KHR
+                                                      : VK_PRESENT_MODE_FIFO_KHR;
+        for (uint32_t i = 0; i < n; i++) if (pm[i] == want) c->presentMode = want;
     }
     /*
      * WUBU_PRESENT=immediate|mailbox|fifo -- measure the three without a rebuild.
@@ -592,10 +613,48 @@ static void destroy_swapchain(wubu_vk *c) {
 
 /* ---- create ---- */
 
+const char *wubu_vk_present_short(const wubu_vk *c) {
+    if (!c) return "-";
+    switch (c->presentMode) {
+        case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMM";
+        case VK_PRESENT_MODE_MAILBOX_KHR:   return "MBX";
+        case VK_PRESENT_MODE_FIFO_KHR:      return "FIFO";
+        default:                            return "?";
+    }
+}
+const char *wubu_vk_present_name(const wubu_vk *c) {
+    if (!c) return "?";
+    switch (c->presentMode) {
+        case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE (lowest latency, may tear)";
+        case VK_PRESENT_MODE_MAILBOX_KHR:   return "MAILBOX (tear-free, never blocks)";
+        case VK_PRESENT_MODE_FIFO_KHR:      return "FIFO (tear-free, +1 refresh latency)";
+        default:                            return "other";
+    }
+}
+
+/*
+ * Live present-mode cycle. Tearing and immediacy are the same coin: IMMEDIATE lets a
+ * flip land mid-scan (tear), MAILBOX cannot tear but the image waits for a scan to pick
+ * it up, FIFO adds a full refresh. Nothing in software removes that trade on a 59.936 Hz
+ * panel, so make it a key press and an on-screen label instead of an argument.
+ */
+void wubu_vk_cycle_present(wubu_vk *c) {
+    if (!c || !c->dev) return;
+    if (c->forcePresent < 0) c->forcePresent = (c->presentMode == VK_PRESENT_MODE_MAILBOX_KHR) ? 2 : 0;
+    else c->forcePresent = (c->forcePresent + 1) % 3;
+    vkDeviceWaitIdle(c->dev);
+    uint32_t w = c->extent.width ? c->extent.width : (uint32_t)c->srcW;
+    uint32_t h = c->extent.height ? c->extent.height : (uint32_t)c->srcH;
+    destroy_swapchain(c);
+    int rc = make_swapchain(c, (int)w, (int)h);
+    fprintf(stderr, "present: %s (rebuild rc=%d)\n", wubu_vk_present_name(c), rc);
+}
+
 wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, int errlen) {
     wubu_vk *c = (wubu_vk *)calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->srcW = srcW; c->srcH = srcH; c->fitMode = fitMode;
+    c->forcePresent = -1;   /* automatic until the owner presses the key */
     c->srcBytes = (VkDeviceSize)srcW * srcH * 2;
     /*
      * Frame generation has to be chosen BEFORE the swapchain exists.

@@ -114,6 +114,15 @@ int  wubu_vk_get_gen(const wubu_vk *c);
  * smooth-looking telemetry feel like 24-35 fps.
  */
 void wubu_vk_set_panel_ms(wubu_vk *c, double panelMs);
+/*
+ * Cycle immediate -> mailbox -> fifo live, rebuilding the swapchain. IMMEDIATE is the
+ * only one that tears and the only one with no vblank wait, so the choice between them
+ * is a judgement call about what looks worse on this particular panel -- the operator
+ * makes it, not the code.
+ */
+void        wubu_vk_cycle_present(wubu_vk *c);
+const char *wubu_vk_present_name(const wubu_vk *c);
+const char *wubu_vk_present_short(const wubu_vk *c);
 unsigned long long wubu_vk_presents(const wubu_vk *c);
 void wubu_vk_gen_stats(const wubu_vk *c, double *srcHz, double *ratio);
 const char *wubu_vk_present_mode(const wubu_vk *c);
