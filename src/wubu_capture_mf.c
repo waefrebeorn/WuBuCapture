@@ -2778,7 +2778,20 @@ static int claim_single_instance(void) {
     return 1;
 }
 
+/*
+ * Start fullscreen when asked (--fs, or WUBU_FS=1).
+ *
+ * This is the single biggest latency lever the app has and it is not a presenter setting.
+ * Windowed, every present is composited by DWM, which costs about a frame no matter which
+ * VK_PRESENT_MODE we pick -- and VRR cannot engage at all, so IMMEDIATE cannot become
+ * tear-free either. Fullscreen (WS_POPUP over the whole monitor) allows independent flip,
+ * which is what makes 1.5 ms present-return an actual 1.5 ms to the glass.
+ */
+static int g_startFS = 0;
+
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
+    if (cmd && strstr(cmd, "--fs")) g_startFS = 1;
+    { const char *e = getenv("WUBU_FS"); if (e && *e && *e != '0') g_startFS = 1; }
     /* Owner check before ANY device, window or GPU object exists. */
     if (!claim_single_instance()) return 0;
 
@@ -3005,8 +3018,23 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
             wx = mi.rcMonitor.left + (mw - ww) / 2;
             wy = mi.rcMonitor.top  + (mh - wh) / 2;
         }
+        /*
+         * Fullscreen at CREATE time when --fs was given, so the very first swapchain is
+         * already borderless over the monitor. Doing it later re-creates the chain after
+         * a few frames of composited window, and the flip-model path cannot engage at all
+         * while a caption and border are present.
+         */
+        DWORD style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        int fx = wx, fy = wy, fw = 1280, fh = 720;
+        if (g_startFS && GetMonitorInfo(mon, &mi)) {
+            style = WS_POPUP | WS_VISIBLE;
+            fx = mi.rcMonitor.left; fy = mi.rcMonitor.top;
+            fw = mi.rcMonitor.right - mi.rcMonitor.left;
+            fh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            fprintf(stderr, "start: fullscreen %dx%d (independent flip; VRR can engage)\n", fw, fh);
+        }
         g_hwnd = CreateWindowEx(0, TEXT("WBC2"), TEXT("WuBuCapture - F fs, ESC quit"),
-            WS_OVERLAPPEDWINDOW|WS_VISIBLE, wx, wy, 1280, 720,
+            style, fx, fy, fw, fh,
             0, 0, hi, 0);
     }
 
