@@ -875,11 +875,11 @@ static void query_display_res(UINT *w, UINT *h) {
 }
 
 /*
- * srcTimeMs is the capture arrival stamp. RenderFrame passes it down so the
+ * srcTimeMsMs is the capture arrival stamp. RenderFrame passes it down so the
  * presenter can measure the true source interval instead of the gap between its
  * own (deliberately blocking, refresh-spaced) calls.
  */
-static void RenderFrame(uint8_t *yuy2, double srcTimeMs) {
+static void RenderFrame(uint8_t *yuy2, double srcTimeMsMs) {
     /*
      * VULKAN PATH. Uploads, decodes and PRESENTS in one call, so the D3D11
      * present site below must be skipped (it is guarded on g_vkctx).
@@ -922,7 +922,7 @@ static void RenderFrame(uint8_t *yuy2, double srcTimeMs) {
         }
         if (g_vkctx) {
             double pms = 0.0;
-            int vrc = wubu_vk_frame(g_vkctx, yuy2, (int)(CAP_W * 2), g_fitMode, &pms, srcTimeMs);
+            int vrc = wubu_vk_frame(g_vkctx, yuy2, (int)(CAP_W * 2), g_fitMode, &pms, srcTimeMsMs);
             if (vrc == 1) wubu_vk_resize(g_vkctx, (int)g_bbW, (int)g_bbH);
             else if (vrc == 2) { fprintf(stderr, "vk: frame failed, falling back to D3D11\n"); wubu_vk_destroy(g_vkctx); g_vkctx = NULL; g_vk = 0; }
             return;
@@ -3562,7 +3562,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
                         g_lastAge = (age > 0.0 && age < 1000.0) ? age : 0.0;
                         LONG k = (InterlockedIncrement(&g_latN) - 1) & (LAT_N - 1);
                         g_lat[k] = age;
-                        RenderFrame(g_bufs[ri], g_bufT[ri]);
+                        /* g_bufT holds QPC SECONDS; wubu_vk_frame's contract is ms. */
+                        RenderFrame(g_bufs[ri], g_bufT[ri] * 1000.0);
                         {
                             static int _tr = 0;
                             QueryPerformanceCounter(&_lt1);

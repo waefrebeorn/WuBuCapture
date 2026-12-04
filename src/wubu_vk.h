@@ -41,7 +41,7 @@ int      wubu_vk_resize(wubu_vk *c, int width, int height);
  * should resize and retry next frame).
  */
 /*
- * srcTimeMs is the CAPTURE ARRIVAL STAMP (same QPC base as the app's qpc_now),
+ * srcTimeMsMs is the CAPTURE ARRIVAL STAMP (same QPC base as the app's qpc_now),
  * 0 if unknown. It is passed in because the module cannot measure the source rate
  * from the gaps between its own calls: the presenter deliberately blocks to space
  * frames on the panel's refreshes, so those gaps include our own waiting. Measuring
@@ -49,7 +49,7 @@ int      wubu_vk_resize(wubu_vk *c, int width, int height);
  * source, which pushed the ratio the wrong way. The stamp is the truth.
  */
 int      wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
-                       double srcTimeMs);
+                       double srcTimeMsMs);
 
 /* One-line state for the window title: device name, present mode, image count. */
 const char *wubu_vk_note(const wubu_vk *c);

@@ -141,7 +141,8 @@ struct wubu_vk {
     double             genLastT;
     double             genSrcMs;       /* MEASURED source frame interval, not a guess */
     double             genLastSrc;     /* last capture arrival stamp (ms) */
-    double             genPhase;       /* display-time position between prevReal and cur, 0..1 */
+    double             genPhase;       /* legacy ramp; the clock now decides the phase */
+    double             genPrevArr;     /* capture arrival of prevReal (ms, QPC) */
     double             motionGate;     /* maxBlockDiff above which blending would smear */
     double             genNextT;       /* deadline for the next generated present (s) */
     int                osdInit;
@@ -163,6 +164,8 @@ struct wubu_vk {
     VkDeviceMemory capMem[MAX_FRAMES_IN_FLIGHT];
     void          *capPtr[MAX_FRAMES_IN_FLIGHT];
     unsigned long long capN, capBlack;                /* presented-images sampled / black */
+    double aLast;                                     /* previous presented phase */
+    double aStepSum, aStepSum2; int aStepN;           /* uniformity of phase advance */
     int                genCap;         /* max presents per source frame for this ratio */
     VkPresentModeKHR   wantMode;
     VkCommandBuffer    cmdGen[MAX_FRAMES_IN_FLIGHT];
@@ -363,7 +366,7 @@ static VkShaderModule mkshader(wubu_vk *c, const uint32_t *code, size_t bytes) {
  * average of exactly one frame per refresh instead of drifting into beats.
  */
 static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
-                     double srcTimeMs);
+                     double srcTimeMsMs);
 
 static int make_image(wubu_vk *c, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags use,
                       VkImage *img, VkDeviceMemory *mem, VkImageView *view, VkImageAspectFlags asp) {
@@ -938,6 +941,7 @@ wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, 
      * camera sits in the tens.
      */
     c->motionGate = 6.0;
+    c->aLast = -1.0;
     {
         const char *m = getenv("WUBU_MCFI");
         if (m && *m == '0') c->mcfiOff = 1;
@@ -1505,10 +1509,10 @@ int wubu_vk_resize(wubu_vk *c, int width, int height) {
 }
 
 int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
-                   double srcTimeMs) {
+                   double srcTimeMsMs) {
     if (!c) return 1;
     if (!c->swap) return 2;
-    if (c->genOn && c->outHz > 1.0) return frame_gen(c, yuy2, pitch, fitMode, outPresentMs, srcTimeMs);
+    if (c->genOn && c->outHz > 1.0) return frame_gen(c, yuy2, pitch, fitMode, outPresentMs, srcTimeMsMs);
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
 
@@ -2026,7 +2030,7 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
 
 
 static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *outPresentMs,
-                     double srcTimeMs) {
+                     double srcTimeMsMs) {
     LARGE_INTEGER freq, qn;
     QueryPerformanceFrequency(&freq);
     VkResult r;
@@ -2252,12 +2256,21 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
      * waiting). The arrival stamp is independent of anything the presenter does.
      */
     double dt = 0.0;
-    if (srcTimeMs > 0.0) {
+    if (srcTimeMsMs > 0.0) {
+        /*
+         * Snapshot BEFORE overwriting genLastSrc. Reading it afterwards gives
+         * prevArr == cur, the phase condition cur > prev + 1 ms never holds, alpha
+         * pins at 1.0 and nothing is interpolated -- measured as "interp 0%,
+         * phstep 0.000" on a 100 Hz panel, i.e. exactly the judder this work is
+         * meant to remove.
+         */
+        double prevArrival = c->genLastSrc;
         if (c->genLastSrc > 0.0) {
-            double iv = (srcTimeMs - c->genLastSrc) * 0.001;
+            double iv = (srcTimeMsMs - c->genLastSrc) * 0.001;
             if (iv > 0.002 && iv < 0.5) dt = iv;
         }
-        c->genLastSrc = srcTimeMs;
+        c->genLastSrc = srcTimeMsMs;
+        if (prevArrival > 0.0) c->genPrevArr = prevArrival;
     }
     if (dt <= 0.0) dt = (c->genLastT > 0.0) ? (now - c->genLastT) : 0.0;
     c->genLastT = now;
@@ -2386,8 +2399,38 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
          * content only appeared inside a blend. Every captured frame must reach the
          * panel; generated frames fill the gaps between them, never replace them.
          */
-        double alpha = (sl == slots - 1) ? 1.0
-                                         : (c->genPhase >= 0.99 ? 0.99 : c->genPhase);
+        /*
+         * PHASE FROM THE CLOCK, not from a per-interval ramp.
+         *
+         * A ramp that restarts at every captured frame makes content time advance
+         * unevenly: a two-slot interval walks 0.6 of an interval then 0.4, while a
+         * one-slot interval walks a whole interval in one refresh. The display is
+         * then fed 10 ms, 10 ms, 3 ms, 20 ms of motion -- judder, and it reads as
+         * WORSE than plain 60 fps even though 100 images per second are going out.
+         *
+         * Content time should advance one refresh's worth per refresh. With one
+         * source interval of lag (so both bracketing frames exist), the position
+         * between prevReal and cur is just how far the WALL CLOCK has moved since
+         * those two frames arrived:
+         *
+         *     alpha = (now - I - prevArrival) / (curArrival - prevArrival)
+         *
+         * At curArrival alpha is 0 (shows prevReal), one refresh later it is
+         * refresh/interval, and by the time the next frame lands it has reached 1.0
+         * exactly as the pair shifts -- continuous, uniform, and no captured frame is
+         * ever skipped. This is what a video player does for 60 -> 100 Hz.
+         */
+        double alpha = 1.0;
+        {
+            double I = c->genSrcMs;
+            double cur = c->genLastSrc, prv = c->genPrevArr;
+            if (c->prevRealValid && I > 1.0 && cur > prv + 1.0) {
+                double contentMs = qpc_dbl() * 1000.0 - I;   /* one interval of lag */
+                alpha = (contentMs - prv) / (cur - prv);
+                if (alpha < 0.0) alpha = 0.0;
+                if (alpha > 1.0) alpha = 1.0;
+            }
+        }
         /*
          * MOTION GATE. Blend = double image on anything that moves.
          *
@@ -2414,6 +2457,13 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
         int blend = wantBlend && (!c->mcfiPipe || !c->descM) && (motion < c->motionGate);
         c->presAll++;
         if (wantBlend) c->presBlend++;
+        /* phase advance between consecutive presents -- the uniformity measure */
+        if (c->aLast >= 0.0) {
+            double d = alpha - c->aLast;
+            if (d < 0.0) d += 1.0;      /* pair shifted: 0.9 -> 0.1 is a 0.2 step */
+            if (d < 1.0) { c->aStepSum += d; c->aStepSum2 += d * d; c->aStepN++; }
+        }
+        c->aLast = alpha;
 
         uint32_t img = 0;
         LARGE_INTEGER q0, q1, q2, q3;
@@ -2760,17 +2810,25 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
             double panelMs = c->outHz > 1.0 ? 1000.0 / c->outHz : 0.0;
             fprintf(stderr, "gen: src %.2f fps -> presented %.2f fps (ratio %.3f, cap %d) "
                             "srcMeasured %.2f Hz pres %s pace %.2fms sd %.2f max %.2f (on-beat %.0f%%) "
-                            "interp %.0f%% (motion %.3f gate %.3f) blackpres %llu/%llu\n",
+                            "interp %.0f%% (motion %.3f gate %.3f) blackpres %llu/%llu "
+                            "phstep %.3f sd %.3f ideal %.3f\n",
                     sfps, pfps, shz > 0.0 ? c->outHz / shz : 0.0, c->genCap, shz,
                     c->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX"
                     : c->presentMode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "IMMEDIATE",
                     mean, sd, c->paceMax,
                     (panelMs > 0.0 && c->paceN) ? 100.0 * (double)c->paceOn / (double)c->paceN : 0.0,
                     c->presAll ? 100.0 * (double)c->presBlend / (double)c->presAll : 0.0,
-                    c->content.maxBlockDiff, c->motionGate, c->capBlack, c->capN);
+                    c->content.maxBlockDiff, c->motionGate, c->capBlack, c->capN,
+                    c->aStepN ? c->aStepSum / c->aStepN : 0.0,
+                    (c->aStepN > 1)
+                        ? sqrt(fmax(0.0, c->aStepSum2 / c->aStepN -
+                                        (c->aStepSum / c->aStepN) * (c->aStepSum / c->aStepN)))
+                        : 0.0,
+                    (c->genSrcMs > 1.0) ? panelMs / c->genSrcMs : 0.0);
             lastP = c->presents; lastT = t; srcN = 0;
             c->paceSum = c->paceSum2 = c->paceMax = 0.0; c->paceN = c->paceOn = 0;
             c->presAll = c->presBlend = 0;
+            c->aStepSum = c->aStepSum2 = 0.0; c->aStepN = 0;
         } else if (lastT <= 0.0) { lastP = c->presents; lastT = t; srcN = 0; }
     }
     return 0;
