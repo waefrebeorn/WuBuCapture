@@ -2294,7 +2294,16 @@ static int frame_gen(wubu_vk *c, const void *yuy2, int pitch, int fitMode, doubl
             }
             c->lastPresT = pt;
         }
-        double alpha = (c->genPhase >= 1.0) ? 1.0 : c->genPhase;
+        /*
+         * The LAST slot of every source frame is the real frame itself.
+         *
+         * The ramp alone could hand a mid-position to a frame that only earned one
+         * slot, so ~1/3 of the captured frames were never displayed at all and their
+         * content only appeared inside a blend. Every captured frame must reach the
+         * panel; generated frames fill the gaps between them, never replace them.
+         */
+        double alpha = (sl == slots - 1) ? 1.0
+                                         : (c->genPhase >= 0.99 ? 0.99 : c->genPhase);
         /*
          * MOTION GATE. Blend = double image on anything that moves.
          *
