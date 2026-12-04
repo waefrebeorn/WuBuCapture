@@ -207,7 +207,11 @@ static double qpc_dbl(void) {
  * idled first because the GPU may still be sampling the previous message.
  */
 static void osd_upload(wubu_vk *c, const char *l1, const char *l2, int accent) {
-    if (!c->osdPtr || !c->osdView || !c->osdStg) return;
+    if (!c->osdPtr || !c->osdView || !c->osdStg) {
+        fprintf(stderr, "osd: UPLOAD SKIPPED ptr=%p view=%p stg=%p  <-- this is why nothing appears\n",
+                (void *)c->osdPtr, (void *)c->osdView, (void *)c->osdStg);
+        return;
+    }
     uint32_t *px = (uint32_t *)c->osdPtr;
     wubu_osd_draw(px, (int)c->osdW, (int)c->osdH, l1, l2, accent);
     /* wubu_osd writes 0xAARRGGBB (B,G,R,A in memory); the image is R8G8B8A8 */
@@ -653,6 +657,14 @@ void wubu_vk_cycle_present(wubu_vk *c) {
     destroy_swapchain(c);
     int rc = make_swapchain(c, (int)w, (int)h);
     fprintf(stderr, "present: %s (rebuild rc=%d)\n", wubu_vk_present_name(c), rc);
+
+    /* Announce it in the picture, exactly like F1 does. */
+    if (c->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR)
+        wubu_vk_osd_text(c, "WUBU  PRESENT  IMMEDIATE", "LOWEST LAG  -  MAY TEAR", 0xFFB400, 2.6);
+    else if (c->presentMode == VK_PRESENT_MODE_FIFO_KHR)
+        wubu_vk_osd_text(c, "WUBU  PRESENT  FIFO", "TEAR-FREE  -  +1 REFRESH", 0x2E7CFF, 2.6);
+    else
+        wubu_vk_osd_text(c, "WUBU  PRESENT  MAILBOX", "TEAR-FREE  -  WAITS FOR SCAN", 0x2E7CFF, 2.6);
 }
 
 wubu_vk *wubu_vk_create(void *hwnd, int srcW, int srcH, int fitMode, char *err, int errlen) {
@@ -1849,7 +1861,9 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
          * test switch, not a mode.
          */
         int forced = getenv("WUBU_FORCE_BLEND") != NULL;
-        int steady = forced || ((c->frameNo >= MAX_FRAMES_IN_FLIGHT) && (c->content.period >= 2));
+        /* Interpolation is a property of the TV demo, not of the pill: an OSD-only
+           frame must never be a blend of two real frames. */
+        int steady = c->demoOn && (forced || ((c->frameNo >= MAX_FRAMES_IN_FLIGHT) && (c->content.period >= 2)));
         if (steady) {
             if (forced) {
                 if ((c->frameNo & 1) == 0)      c->demoBlend = 1;
@@ -1873,8 +1887,15 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &db);
 
         float pc2[8];
-        pc2[0] = 0.5f; pc2[1] = c->tvSharpen; pc2[2] = c->tvSat; pc2[3] = c->demoBlend ? 1.0f : 0.0f;
+        /* OSD-only frames (demo off) go through the same pass, so they must not also
+           apply the television look: neutral sharpen and unity saturation. */
+        float tv_sh = c->demoOn ? c->tvSharpen : 0.0f;
+        float tv_sa = c->demoOn ? c->tvSat : 1.0f;
+        pc2[0] = 0.5f; pc2[1] = tv_sh; pc2[2] = tv_sa; pc2[3] = c->demoBlend ? 1.0f : 0.0f;
         osd_rect(c, &pc2[4]);
+        if (!c->demoOn && ((c->frameNo % 30) == 0))
+            fprintf(stderr, "osd: draw rect x=%.0f y=%.0f w=%.0f h=%.0f  (demo off, osdUntil-now=%.2fs)\n",
+                    pc2[4], pc2[5], pc2[6], pc2[7], c->osdUntil - qpc_dbl());
         VkDescriptorSet tset = c->demoUsePending ? c->descT2 : c->descT1;
         osd_layout_once(c, cb);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->tvPipe);
@@ -2040,7 +2061,17 @@ int wubu_vk_frame(wubu_vk *c, const void *yuy2, int pitch, int fitMode, double *
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &scissor);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->gfxPipe);
-    VkDescriptorSet blitSet = c->demoOn ? c->descG2 : c->descG;
+    /*
+     * descG  binding 0 is rgbaView (the raw decode).
+     * descG2 binding 0 is demoView  (what tv.comp wrote).
+     *
+     * The OSD pill is composited into demoImg by the pass above, so this choice has to
+     * follow "did the pass run", not "is the demo on". Keying it off demoOn alone drew
+     * the pill into an image nobody sampled -- which is exactly why F2's OSD never
+     * appeared while F1's did.
+     */
+    int tvRan = (c->demoOn || c->osdUntil > 0.0);
+    VkDescriptorSet blitSet = tvRan ? c->descG2 : c->descG;
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->gfxLayout, 0, 1, &blitSet, 0, NULL);
     vkCmdPushConstants(cb, c->gfxLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, pc);
     vkCmdDraw(cb, 3, 1, 0, 0);
@@ -3081,6 +3112,22 @@ const char *wubu_vk_present_mode(const wubu_vk *c) {
 void wubu_vk_osd(wubu_vk *c, double seconds) {
     if (!c) return;
     c->osdUntil = qpc_dbl() + (seconds > 0.0 ? seconds : 1.8);
+}
+
+/*
+ * Show arbitrary text in the same television pill F1 uses.
+ *
+ * The pill is rasterised on the CPU into a host-visible RGBA image and composited by
+ * tv.comp, so changing the message is a memcpy plus one one-shot upload -- there is no
+ * second pipeline to keep in sync. This is what makes F2 able to answer the key press
+ * the way F1 does, instead of only changing the title bar.
+ */
+void wubu_vk_osd_text(wubu_vk *c, const char *l1, const char *l2, int accent, double seconds) {
+    if (!c) return;
+    osd_upload(c, l1, l2, accent);
+    c->osdUntil = qpc_dbl() + (seconds > 0.0 ? seconds : 2.2);
+    fprintf(stderr, "osd: '%s' / '%s' for %.1fs\n", l1 ? l1 : "", l2 ? l2 : "",
+            seconds > 0.0 ? seconds : 2.2);
 }
 
 void wubu_vk_set_demo(wubu_vk *c, int on) {

@@ -87,6 +87,9 @@ void wubu_vk_content_get(wubu_vk *c, wubu_vk_content *out);
  * OFF: the plain decoded frame, no extra passes.
  */
 void wubu_vk_osd(wubu_vk *c, double seconds);
+
+/* Same pill as F1, with your own text (0xRRGGBB accent). */
+void wubu_vk_osd_text(wubu_vk *c, const char *l1, const char *l2, int accent, double seconds);
 void wubu_vk_set_demo(wubu_vk *c, int on);
 int  wubu_vk_get_demo(const wubu_vk *c);
 
