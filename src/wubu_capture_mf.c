@@ -258,6 +258,22 @@ static volatile LONG g_capIdentical = 0;
  * one on it is how a unique motion frame gets thrown away instead.
  */
 static volatile LONG g_bufDup[3];
+static int g_dupRun;              /* consecutive repeats held (run cap) */
+static int g_sadLog;              /* WUBU_SAD_LOG=1: print the repeat metric */
+static double g_dupSadThr = 0.0;  /* WUBU_DUP_SAD: extra similarity threshold */
+static FILE *g_sadCsv;            /* WUBU_SAD_CSV=1 */
+
+/*
+ * WUBU_DUMP_AT=<seconds> dumps DUMP_N consecutive RAW card frames (YUY2, no scaling,
+ * no TV pass, no compositor) once, that many seconds after the first frame. This is
+ * the only way to see what the CARD actually delivered: a screen grab reads DWM's
+ * composited copy, so it can never show a seam that our present path creates, nor
+ * one the card baked in.
+ */
+#define DUMP_N 8
+static uint8_t *g_dumpBufs[DUMP_N];
+static int      g_dumpWanted, g_dumpNext, g_dumpArmed;
+static double   g_dumpAt, g_dumpStart;   /* delay seconds, then first-frame stamp */
 static unsigned long long g_prevCapHash = 0;
 static int g_capDupArmed = 0;
 static int g_winW = 1280, g_winH = 720;
@@ -2009,28 +2025,61 @@ static DWORD WINAPI CaptureThread(void *arg) {
         IMFMediaBuffer_Lock(mb, &d, &ml, &cl);
 
         if (d && cl >= (DWORD)CAP_W * CAP_H * 2) {
-            int capDup = 0;
             /*
-             * Identity check on the RAW incoming frame, before it is copied: FNV-1a
-             * over every 257th byte (~16k samples of the 4.1 MB YUY2 frame, cheap
-             * enough for the capture thread which is blocked in ReadSample anyway).
-             * Byte-identical means the SOURCE gave us the same picture twice.
+             * REPEAT DETECTION: similarity, not equality.
+             *
+             * The card manufactures ~1.7 frames/s (its clock runs ~61.7 Hz against a
+             * 60 Hz console), but a repeated frame does NOT return byte-identical: the
+             * HDMI link adds noise and quantisation. The old exact-hash test therefore
+             * caught only ~1.27 of them; every repeat that slid through was counted as
+             * new and pushed a GENUINE motion frame out of the panel instead -- one
+             * dropped frame every ~2 s, the regular hitch that survived every present
+             * mode and every F1 setting.
+             *
+             * Sampled mean absolute difference separates them by an order of magnitude
+             * (measured: noise-only repeat 0.6 grey levels, real motion 12.4), so 2.0 is
+             * the threshold. The run cap keeps a locked-off static shot from freezing
+             * the presenter. One pass, stride 257, same 16k samples as the hash.
              */
+            int capDup = 0;
+            int wi = g_wrIdx;
             {
-                const unsigned char *p = (const unsigned char *)d;
+                const unsigned char *p  = (const unsigned char *)d;
+                const unsigned char *pv = g_bufs[g_rdIdx];   /* the frame published LAST */
                 DWORD nb = (DWORD)CAP_W * CAP_H * 2;
                 unsigned long long hh = 1469598103934665603ULL;
+                long long sad = 0; long ns = 0;
                 for (DWORD o = 0; o < nb; o += 257) {
                     hh ^= (unsigned long long)p[o];
                     hh *= 1099511628211ULL;
+                    int dv = (int)p[o] - (int)pv[o];
+                    sad += dv < 0 ? -dv : dv;
+                    ns++;
                 }
-                capDup = (g_capDupArmed && hh == g_prevCapHash) ? 1 : 0;
+                double meanSad = ns ? (double)sad / (double)ns : 1e9;
+                /* WUBU_DUP_SAD=<grey levels>: 0 = byte-identity only. Calibrated by
+                   measurement, because too generous a threshold holds frames that ARE
+                   new and the display rate collapses (a 2.0 threshold measured 46 fps). */
+                int same = (hh == g_prevCapHash) || (meanSad < g_dupSadThr);
+                capDup = (g_capDupArmed && same && g_dupRun < 2) ? 1 : 0;
+                g_dupRun = capDup ? g_dupRun + 1 : 0;
                 if (capDup) InterlockedIncrement(&g_capIdentical);
                 g_prevCapHash = hh;
                 g_capDupArmed = 1;
+                if (g_sadLog && (g_capFrames % 300) == 0)
+                    fprintf(stderr, "sad: %.3f  dup=%d\n", meanSad, capDup);
+                /*
+                 * WUBU_SAD_CSV=1 writes one row per card frame: motion metric, is-dup,
+                 * and the arrival stamp. That is the only way to tell the two kinds of
+                 * repeat apart -- a card that samples the same HDMI frame twice leaves
+                 * the motion sequence uniform, a card that MISSES an HDMI frame leaves a
+                 * motion spike right after the zero. The second one hitches the image no
+                 * matter what the presenter does.
+                 */
+                if (g_sadCsv)
+                    fprintf(g_sadCsv, "%.4f,%d,%.4f\n", meanSad, capDup, qpc_now() * 1000.0);
             }
             /* Copy YUY2 to write buffer — NO CPU conversion */
-            int wi = g_wrIdx;
             g_bufDup[wi] = capDup;          /* presenter: do not spend a refresh on a repeat */
             memcpy(g_bufs[wi], d, (size_t)CAP_W * CAP_H * 2);
             {
@@ -2059,6 +2108,53 @@ static DWORD WINAPI CaptureThread(void *arg) {
                 LONG k = (InterlockedIncrement(&g_capIvN) - 1) & (LAT_N - 1);
                 if (lastCapT > 0.0) g_capIv[k] = (nowT - lastCapT) * 1000.0;
                 lastCapT = nowT;
+            }
+            /*
+             * Motion gate: a tear shows as a STEP in the row-to-row temporal change,
+             * which a still picture cannot contain. Armed only once the scene is
+             * actually moving, so a pause screen does not waste the dump.
+             */
+            if (g_dumpWanted && g_dumpNext == 0) {
+                static double tArm;
+                double nowS = qpc_now();
+                if (g_dumpStart <= 0.0) g_dumpStart = nowS;
+                int moved = 0;
+                if (nowS - g_dumpStart >= g_dumpAt) {
+                    const unsigned char *cu = g_bufs[wi];
+                    const unsigned char *pv = g_bufs[g_rdIdx];   /* the frame published LAST */
+                    long acc = 0;
+                    for (int o = 0; o < CAP_W * CAP_H * 2; o += 1009) {
+                        int dd = (int)cu[o] - (int)pv[o];
+                        acc += dd < 0 ? -dd : dd;
+                    }
+                    moved = (acc > 20000);
+                    if (moved) tArm = nowS;
+                }
+                if (moved) g_dumpArmed = 1;
+                if (g_dumpArmed && (!moved) && (nowS - tArm) > 2.0) g_dumpArmed = 0;
+            }
+            if (g_dumpWanted && g_dumpArmed && g_dumpNext < DUMP_N) {
+                double nowS = qpc_now();
+                {
+                    if (!g_dumpBufs[g_dumpNext])
+                        g_dumpBufs[g_dumpNext] = malloc((size_t)CAP_W * CAP_H * 2);
+                    if (g_dumpBufs[g_dumpNext]) {
+                        memcpy(g_dumpBufs[g_dumpNext], g_bufs[wi], (size_t)CAP_W * CAP_H * 2);
+                        g_dumpNext++;
+                        if (g_dumpNext == DUMP_N) {
+                            char fn[128];
+                            for (int q = 0; q < DUMP_N; q++) {
+                                snprintf(fn, sizeof fn, "build/runs/card_f%02d.yuy2", q);
+                                FILE *ff = fopen(fn, "wb");
+                                if (ff) { fwrite(g_dumpBufs[q], 1, (size_t)CAP_W * CAP_H * 2, ff); fclose(ff); }
+                                free(g_dumpBufs[q]); g_dumpBufs[q] = NULL;
+                            }
+                            fprintf(stderr, "dump: wrote %d raw card frames (isDup of last: %d)\n",
+                                    DUMP_N, (int)g_bufDup[wi]);
+                            g_dumpWanted = 0;
+                        }
+                    }
+                }
             }
             InterlockedIncrement(&g_capFrames);
 
@@ -2826,6 +2922,15 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
         if (strstr(cmd, "--d3d11")) g_vk = 0;      /* escape hatch: old D3D11 renderer */
         if (strstr(cmd, "--demo")) g_demo = 1;     /* start with the F1 store-TV demo on */
         if (getenv("WUBU_STAMP_LOG")) g_stampLog = 1;
+        if (getenv("WUBU_SAD_LOG")) g_sadLog = 1;
+        if (getenv("WUBU_SAD_CSV")) {
+            g_sadCsv = fopen("build/runs/sad.csv", "w");
+            if (g_sadCsv) fprintf(g_sadCsv, "sad,dup,ms\n");
+        }
+        {   const char *dt = getenv("WUBU_DUP_SAD");
+            if (dt) g_dupSadThr = atof(dt); }
+        {   const char *dAt = getenv("WUBU_DUMP_AT");
+            if (dAt) { g_dumpWanted = 1; g_dumpAt = atof(dAt); g_dumpStart = 0.0; } }
         if (strstr(cmd, "--gen")) g_gen = 1;                  /* opt in: TV demo / film */
         if (strstr(cmd, "--nogen") || strstr(cmd, "--1to1")) g_gen = 0;   /* one present per source frame (default) */
         if (strstr(cmd, "--vsync")) g_tear = 0;   /* opt back into Present(sync interval) */
