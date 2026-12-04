@@ -460,10 +460,47 @@ static int make_swapchain(wubu_vk *c, int w, int h) {
             for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_FIFO_KHR) c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
         }
     } else {
+        /*
+         * MAILBOX FIRST, and measured rather than assumed. One present per captured
+         * frame at 60 fps into a 100 Hz panel, all three modes tried on the same build:
+         *
+         *   immediate  lat 1.7 / 2.4 ms   pres 5.24 ms   may tear
+         *   mailbox    lat 1.8 / 2.6 ms   pres 2.44 ms   no tear
+         *   fifo       lat 8.7 / 27.5 ms  pres 6.79 ms   no tear
+         *
+         * MAILBOX costs 0.1 ms over immediate and cannot tear, because it does not
+         * block while the queue has room -- FIFO's cost is the blocking, not the
+         * vblank lock. So: MAILBOX, then immediate, then FIFO as the floor.
+         */
         c->presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        if (c->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)
-            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_MAILBOX_KHR) c->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        if (c->presentMode != VK_PRESENT_MODE_MAILBOX_KHR) {
+            for (uint32_t i = 0; i < n; i++) if (pm[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) c->presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        }
+    }
+    /*
+     * WUBU_PRESENT=immediate|mailbox|fifo -- measure the three without a rebuild.
+     *
+     * At 60 fps of content on a 100 Hz panel these are the only three honest choices,
+     * and they trade exactly what they look like they trade:
+     *   immediate  ~2 ms latency, may tear (flip can land mid-scan)
+     *   mailbox    vblank-locked so no tear, never blocks, queue holds the newest
+     *   fifo       vblank-locked, blocks, adds a full refresh of latency
+     * 60/100 = 1.667 means the picture cannot advance evenly on ANY of them without
+     * synthesised frames; what the mode changes is latency and tearing.
+     */
+    {
+        const char *pmv = getenv("WUBU_PRESENT");
+        if (pmv && *pmv) {
+            VkPresentModeKHR want2 = c->presentMode;
+            if (!_stricmp(pmv, "immediate")) want2 = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            else if (!_stricmp(pmv, "mailbox")) want2 = VK_PRESENT_MODE_MAILBOX_KHR;
+            else if (!_stricmp(pmv, "fifo"))    want2 = VK_PRESENT_MODE_FIFO_KHR;
+            int avail = 0;
+            for (uint32_t i = 0; i < n; i++) if (pm[i] == want2) avail = 1;
+            if (avail) c->presentMode = want2;
+            else fprintf(stderr, "vk: WUBU_PRESENT=%s not offered by this surface\n", pmv);
+        }
     }
     free(pm);
 

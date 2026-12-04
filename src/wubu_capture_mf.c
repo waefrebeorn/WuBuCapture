@@ -220,7 +220,19 @@ static int g_vk_gen = 0;  /* frame gen is presenting/pacing; the app's grid must
  * 144 Hz panel each get their own correct ratio. --nogen (or WUBU_GEN_HZ=0) turns
  * it off; F1 is the picture "store TV" look and is independent of this.
  */
-static int g_gen = 1;    /* frame generation to fill a faster panel's refreshes */
+/*
+ * FRAME GENERATION IS OFF BY DEFAULT.
+ *
+ * Rejected on sight: 60 -> 100 Hz interpolation needs one source interval of lag so
+ * both bracketing frames exist, which is 16.7 ms of latency on top of capture and
+ * decode, and its phase jitter (sd 0.136) is itself judder. For a capture card on a
+ * game console that trade is wrong -- latency is the thing you cannot buy back.
+ *
+ * Default is now one present per captured frame, on arrival, no pacing sleep and no
+ * synthesised images. --gen (or F1, the TV demo) turns generation back on for
+ * watching film, where 16.7 ms does not matter and even motion does.
+ */
+static int g_gen = 0;
 static int g_demo = 0;   /* F1: store-TV demo (sharpen + colour + frame interpolation) */
 static int g_vk = 1;
 static wubu_vk *g_vkctx = NULL;
@@ -2716,8 +2728,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
         if (strstr(cmd, "--vk")) g_vk = 1;         /* Vulkan decode+scale+present (default) */
         if (strstr(cmd, "--d3d11")) g_vk = 0;      /* escape hatch: old D3D11 renderer */
         if (strstr(cmd, "--demo")) g_demo = 1;     /* start with the F1 store-TV demo on */
-        if (strstr(cmd, "--gen")) g_gen = 1;       /* kept for scripts: generation is default */
-        if (strstr(cmd, "--nogen") || strstr(cmd, "--1to1")) g_gen = 0;   /* one present per source frame */
+        if (strstr(cmd, "--gen")) g_gen = 1;                  /* opt in: TV demo / film */
+        if (strstr(cmd, "--nogen") || strstr(cmd, "--1to1")) g_gen = 0;   /* one present per source frame (default) */
         if (strstr(cmd, "--vsync")) g_tear = 0;   /* opt back into Present(sync interval) */
         /*
          * WHICH CLOCK DRIVES US -- MEASURED, AND THE ANSWER IS "NOT OURS".
